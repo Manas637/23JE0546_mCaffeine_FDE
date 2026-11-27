@@ -1,0 +1,513 @@
+from decimal import Decimal
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi.responses import RedirectResponse
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from app.auth import get_current_user, has_role
+from app.config import get_settings
+from app.db import get_db
+from app.logging_config import logger
+from app.models import POActionHistory, POLineItem, PurchaseOrder, User
+from app.pdf_parser import parse_po_pdf
+from app.schemas import (
+    ActionHistoryOut,
+    POCreateOrUpdateRequest,
+    PODetailOut,
+    POListItemOut,
+    RejectRequest,
+    format_date_ddmmyyyy,
+    paise_to_rupees_str,
+    parse_money_to_paise,
+    parse_po_date,
+)
+from app.storage import StorageError, storage_client
+from app.validation import compute_line_expected_paise, validate_purchase_order
+
+router = APIRouter(prefix="/api/pos", tags=["purchase-orders"])
+
+EDITABLE_STATUSES = {"DRAFT", "REJECTED"}
+
+
+def _load_po(db: Session, po_id: str) -> PurchaseOrder:
+    po = db.execute(
+        select(PurchaseOrder)
+        .options(
+            selectinload(PurchaseOrder.creator),
+            selectinload(PurchaseOrder.line_items),
+            selectinload(PurchaseOrder.action_history),
+        )
+        .where(PurchaseOrder.id == po_id)
+    ).scalar_one_or_none()
+    if not po:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Purchase order not found.",
+        )
+    return po
+
+
+def _assert_can_view_po(user: User, po: PurchaseOrder) -> None:
+    is_owner = po.created_by == user.id
+    is_approver = has_role(user, "APPROVER")
+    if is_owner:
+        return
+    if is_approver and po.status != "DRAFT":
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You do not have permission to access this purchase order.",
+    )
+
+
+def _assert_can_edit_po(user: User, po: PurchaseOrder) -> None:
+    if po.created_by != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the PO creator can edit this purchase order.",
+        )
+    if po.status not in EDITABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Purchase order in status '{po.status}' is locked and cannot be edited.",
+        )
+
+
+def _serialize_list_item(po: PurchaseOrder) -> POListItemOut:
+    return POListItemOut(
+        id=po.id,
+        po_number=po.po_number,
+        po_date=po.po_date.isoformat() if po.po_date else None,
+        po_date_display=format_date_ddmmyyyy(po.po_date),
+        vendor_name=po.vendor_name,
+        document_total_paise=po.document_total_paise,
+        document_total=paise_to_rupees_str(po.document_total_paise),
+        calculated_total_paise=po.calculated_total_paise,
+        calculated_total=paise_to_rupees_str(po.calculated_total_paise) or "0.00",
+        totals_match=po.totals_match,
+        extraction_method=po.extraction_method,
+        status=po.status,
+        created_by=po.created_by,
+        creator_username=po.creator.username if po.creator else "",
+        pdf_filename=po.pdf_filename,
+        created_at=po.created_at,
+        updated_at=po.updated_at,
+    )
+
+
+def _serialize_detail(
+    db: Session,
+    po: PurchaseOrder,
+    attempted_duplicate_po: str | None = None,
+) -> PODetailOut:
+    summary, line_items_out = validate_purchase_order(
+        db, po, override_attempted_po_number=attempted_duplicate_po
+    )
+    history_out = [
+        ActionHistoryOut(
+            id=h.id,
+            actor_id=h.actor_id,
+            actor_username=h.actor_username,
+            action=h.action,
+            from_status=h.from_status,
+            to_status=h.to_status,
+            remark=h.remark,
+            created_at=h.created_at,
+        )
+        for h in po.action_history
+    ]
+    return PODetailOut(
+        id=po.id,
+        po_number=po.po_number,
+        po_date=po.po_date.isoformat() if po.po_date else None,
+        po_date_display=format_date_ddmmyyyy(po.po_date),
+        vendor_name=po.vendor_name,
+        document_total_paise=po.document_total_paise,
+        document_total=paise_to_rupees_str(po.document_total_paise),
+        calculated_total_paise=summary.calculated_total_paise,
+        calculated_total=summary.calculated_total,
+        totals_match=summary.totals_match,
+        extraction_method=po.extraction_method,
+        extraction_notes=po.extraction_notes,
+        status=po.status,
+        created_by=po.created_by,
+        creator_username=po.creator.username if po.creator else "",
+        pdf_filename=po.pdf_filename,
+        pdf_size_bytes=po.pdf_size_bytes,
+        has_pdf=bool(po.pdf_storage_key),
+        created_at=po.created_at,
+        updated_at=po.updated_at,
+        line_items=line_items_out,
+        action_history=history_out,
+        validation=summary,
+    )
+
+
+def _record_history(
+    db: Session,
+    po_id: str,
+    user: User,
+    action: str,
+    from_status: str | None,
+    to_status: str,
+    remark: str | None = None,
+) -> None:
+    db.add(
+        POActionHistory(
+            po_id=po_id,
+            actor_id=user.id,
+            actor_username=user.username,
+            action=action,
+            from_status=from_status,
+            to_status=to_status,
+            remark=remark,
+        )
+    )
+
+
+@router.get("", response_model=list[POListItemOut])
+def list_pos(
+    scope: str = "all",
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    List POs visible to the current user:
+    - Creators see only their own POs.
+    - Approvers see SUBMITTED (and decided APPROVED/REJECTED) POs from all creators, never others' DRAFTs.
+    - Lead (Creator + Approver) sees both sets according to scope ('mine', 'queue', or 'all').
+    """
+    is_creator = has_role(current_user, "CREATOR")
+    is_approver = has_role(current_user, "APPROVER")
+
+    query = select(PurchaseOrder).options(selectinload(PurchaseOrder.creator))
+
+    if scope == "mine":
+        query = query.where(PurchaseOrder.created_by == current_user.id)
+    elif scope == "queue":
+        if not is_approver:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Approvers can access the approval queue.",
+            )
+        query = query.where(PurchaseOrder.status == "SUBMITTED")
+    else:
+        if is_approver and is_creator:
+            query = query.where(
+                (PurchaseOrder.created_by == current_user.id)
+                | (PurchaseOrder.status != "DRAFT")
+            )
+        elif is_approver:
+            query = query.where(PurchaseOrder.status != "DRAFT")
+        else:
+            query = query.where(PurchaseOrder.created_by == current_user.id)
+
+    rows = db.execute(query.order_by(PurchaseOrder.updated_at.desc())).scalars().all()
+    return [_serialize_list_item(po) for po in rows]
+
+
+@router.post("/upload", response_model=PODetailOut, status_code=status.HTTP_201_CREATED)
+async def upload_po_pdf(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not has_role(current_user, "CREATOR"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Creators can upload Purchase Orders.",
+        )
+
+    settings = get_settings()
+    filename = file.filename or "purchase_order.pdf"
+    if not filename.lower().endswith(".pdf") and file.content_type not in (
+        "application/pdf",
+        "application/octet-stream",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files are supported.",
+        )
+
+    pdf_bytes = await file.read()
+    if len(pdf_bytes) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded PDF is empty.",
+        )
+    if len(pdf_bytes) > settings.max_pdf_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="PDF exceeds the maximum allowed size of 5 MB.",
+        )
+    if not pdf_bytes.startswith(b"%PDF"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File content does not appear to be a valid PDF.",
+        )
+
+    # 1. Store original PDF in object storage (never server disk)
+    object_key = storage_client.build_object_key(current_user.id, filename)
+    try:
+        storage_client.upload_pdf(object_key, pdf_bytes)
+    except StorageError as exc:
+        logger.error("PDF upload storage error for user=%s: %s", current_user.username, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not store PDF in object storage. Please try again.",
+        )
+
+    # 2. Extract PO fields & line items
+    parsed = parse_po_pdf(pdf_bytes)
+
+    calc_total = sum(item.line_total_paise for item in parsed.line_items)
+    totals_match = (
+        bool(parsed.line_items)
+        and parsed.document_total_paise is not None
+        and abs(calc_total - parsed.document_total_paise) <= 100
+    )
+
+    po_number_clean = parsed.po_number.strip() if parsed.po_number else None
+    attempted_dup: str | None = None
+    notes = parsed.notes
+
+    po = PurchaseOrder(
+        po_number=po_number_clean,
+        po_date=parsed.po_date,
+        vendor_name=parsed.vendor_name,
+        document_total_paise=parsed.document_total_paise,
+        calculated_total_paise=calc_total,
+        totals_match=totals_match,
+        extraction_method=parsed.extraction_method,
+        extraction_notes=notes,
+        status="DRAFT",
+        created_by=current_user.id,
+        pdf_storage_key=object_key,
+        pdf_filename=filename,
+        pdf_size_bytes=len(pdf_bytes),
+    )
+
+    # Attempt insert enforcing DB unique constraint on po_number.
+    # If duplicate po_number is detected on PDF upload, preserve the DRAFT with po_number=None
+    # so the creator sees the highlighted duplicate warning in the review form.
+    try:
+        with db.begin_nested():
+            db.add(po)
+            db.flush()
+    except IntegrityError:
+        attempted_dup = po_number_clean
+        po.po_number = None
+        dup_note = f"Duplicate PO detected: '{attempted_dup}' already exists in the system."
+        po.extraction_notes = f"{notes} | {dup_note}" if notes else dup_note
+        db.add(po)
+        db.flush()
+
+    for idx, li in enumerate(parsed.line_items):
+        db.add(
+            POLineItem(
+                po_id=po.id,
+                line_order=idx,
+                sku=li.sku,
+                description=li.description,
+                quantity=li.quantity,
+                unit_price_paise=li.unit_price_paise,
+                line_total_paise=li.line_total_paise,
+            )
+        )
+
+    _record_history(
+        db,
+        po_id=po.id,
+        user=current_user,
+        action="CREATED",
+        from_status=None,
+        to_status="DRAFT",
+        remark=f"Uploaded PDF ({parsed.extraction_method})",
+    )
+    db.commit()
+
+    loaded = _load_po(db, po.id)
+    return _serialize_detail(db, loaded, attempted_duplicate_po=attempted_dup)
+
+
+@router.post("", response_model=PODetailOut, status_code=status.HTTP_201_CREATED)
+def create_manual_po(
+    body: POCreateOrUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not has_role(current_user, "CREATOR"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Creators can create Purchase Orders.",
+        )
+
+    po = PurchaseOrder(
+        extraction_method="manual",
+        status="DRAFT",
+        created_by=current_user.id,
+    )
+    _apply_po_fields(po, body)
+
+    try:
+        db.add(po)
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PO number already exists.",
+        )
+
+    _replace_line_items(db, po, body)
+    _record_history(
+        db,
+        po_id=po.id,
+        user=current_user,
+        action="CREATED",
+        from_status=None,
+        to_status="DRAFT",
+        remark="Created manually",
+    )
+    db.commit()
+    return _serialize_detail(db, _load_po(db, po.id))
+
+
+@router.get("/{po_id}", response_model=PODetailOut)
+def get_po(
+    po_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    po = _load_po(db, po_id)
+    _assert_can_view_po(current_user, po)
+    return _serialize_detail(db, po)
+
+
+def _apply_po_fields(po: PurchaseOrder, body: POCreateOrUpdateRequest) -> None:
+    po.po_number = body.po_number.strip() if body.po_number and body.po_number.strip() else None
+
+    try:
+        po.po_date = parse_po_date(body.po_date) if body.po_date else None
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    po.vendor_name = body.vendor_name.strip() if body.vendor_name and body.vendor_name.strip() else None
+
+    try:
+        po.document_total_paise = (
+            parse_money_to_paise(body.document_total)
+            if body.document_total is not None and str(body.document_total).strip() != ""
+            else None
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+def _replace_line_items(db: Session, po: PurchaseOrder, body: POCreateOrUpdateRequest) -> None:
+    for existing in list(po.line_items):
+        db.delete(existing)
+    db.flush()
+
+    calc_total = 0
+    for idx, item in enumerate(body.line_items):
+        try:
+            unit_p = parse_money_to_paise(item.unit_price)
+            if unit_p is None:
+                raise ValueError("Unit price is required")
+            if item.line_total is not None and str(item.line_total).strip() != "":
+                line_t = parse_money_to_paise(item.line_total) or 0
+            else:
+                line_t = compute_line_expected_paise(Decimal(item.quantity), unit_p)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+        calc_total += line_t
+        db.add(
+            POLineItem(
+                po_id=po.id,
+                line_order=idx,
+                sku=item.sku.strip(),
+                description=item.description.strip(),
+                quantity=Decimal(item.quantity),
+                unit_price_paise=unit_p,
+                line_total_paise=line_t,
+            )
+        )
+
+    po.calculated_total_paise = calc_total
+    po.totals_match = (
+        len(body.line_items) > 0
+        and po.document_total_paise is not None
+        and abs(calc_total - po.document_total_paise) <= 100
+    )
+
+
+@router.put("/{po_id}", response_model=PODetailOut)
+def update_po(
+    po_id: str,
+    body: POCreateOrUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    po = _load_po(db, po_id)
+    _assert_can_edit_po(current_user, po)
+
+    try:
+        _apply_po_fields(po, body)
+        _replace_line_items(db, po, body)
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PO number already exists.",
+        )
+
+    _record_history(
+        db,
+        po_id=po.id,
+        user=current_user,
+        action="EDITED",
+        from_status=po.status,
+        to_status=po.status,
+        remark="Updated PO fields/line items",
+    )
+    db.commit()
+    return _serialize_detail(db, _load_po(db, po.id))
+
+
+@router.get("/{po_id}/pdf")
+def get_po_pdf(
+    po_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    po = _load_po(db, po_id)
+    _assert_can_view_po(current_user, po)
+    if not po.pdf_storage_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No original PDF is attached to this purchase order.",
+        )
+
+    signed_url = storage_client.create_signed_url(po.pdf_storage_key, expires_in=300)
+    if signed_url:
+        return RedirectResponse(url=signed_url, status_code=status.HTTP_302_FOUND)
+
+    try:
+        pdf_bytes = storage_client.download_pdf(po.pdf_storage_key)
+    except StorageError as exc:
+        logger.error("Failed to fetch PDF for po=%s: %s", po.id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not load original PDF from storage.",
+        )
+
+    filename = po.pdf_filename or "purchase_order.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
