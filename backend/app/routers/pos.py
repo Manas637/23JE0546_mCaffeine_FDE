@@ -478,6 +478,168 @@ def update_po(
     return _serialize_detail(db, _load_po(db, po.id))
 
 
+@router.post("/{po_id}/submit", response_model=PODetailOut)
+def submit_po(
+    po_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    po = _load_po(db, po_id)
+    if po.created_by != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the PO creator can submit this purchase order.",
+        )
+    if po.status not in EDITABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot submit a purchase order in status '{po.status}'.",
+        )
+
+    summary, _ = validate_purchase_order(db, po)
+    if not summary.no_duplicate_po_number:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="PO number already exists.",
+        )
+    if not summary.can_submit:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "message": "PO failed server validation checks and cannot be submitted.",
+                "issues": [issue.model_dump() for issue in summary.issues],
+            },
+        )
+
+    prev_status = po.status
+    action_name = "RESUBMITTED" if prev_status == "REJECTED" else "SUBMITTED"
+
+    # Atomic conditional update
+    result = db.execute(
+        update(PurchaseOrder)
+        .where(PurchaseOrder.id == po.id, PurchaseOrder.status.in_(list(EDITABLE_STATUSES)))
+        .values(status="SUBMITTED", calculated_total_paise=summary.calculated_total_paise, totals_match=summary.totals_match)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Purchase order status changed concurrently.",
+        )
+
+    _record_history(
+        db,
+        po_id=po.id,
+        user=current_user,
+        action=action_name,
+        from_status=prev_status,
+        to_status="SUBMITTED",
+        remark="Resubmitted after rejection" if prev_status == "REJECTED" else "Submitted for Finance approval",
+    )
+    db.commit()
+    logger.info("PO %s %s by %s", po.po_number or po.id, action_name, current_user.username)
+    return _serialize_detail(db, _load_po(db, po.id))
+
+
+@router.post("/{po_id}/approve", response_model=PODetailOut)
+def approve_po(
+    po_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not has_role(current_user, "APPROVER"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Approvers can approve purchase orders.",
+        )
+
+    po = _load_po(db, po_id)
+    if po.created_by == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Nobody can approve their own purchase order.",
+        )
+
+    # Atomic conditional update guarantees two simultaneous approve clicks cannot both succeed
+    result = db.execute(
+        update(PurchaseOrder)
+        .where(PurchaseOrder.id == po.id, PurchaseOrder.status == "SUBMITTED")
+        .values(status="APPROVED")
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only a SUBMITTED PO can be approved (current status: '{po.status}').",
+        )
+
+    _record_history(
+        db,
+        po_id=po.id,
+        user=current_user,
+        action="APPROVED",
+        from_status="SUBMITTED",
+        to_status="APPROVED",
+        remark="Approved by Finance",
+    )
+    db.commit()
+    logger.info("PO %s APPROVED by %s", po.po_number or po.id, current_user.username)
+    return _serialize_detail(db, _load_po(db, po.id))
+
+
+@router.post("/{po_id}/reject", response_model=PODetailOut)
+def reject_po(
+    po_id: str,
+    body: RejectRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not has_role(current_user, "APPROVER"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Approvers can reject purchase orders.",
+        )
+
+    reason = body.reason.strip()
+    if not reason:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A non-empty rejection reason is required.",
+        )
+
+    po = _load_po(db, po_id)
+    if po.created_by == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Nobody can reject their own purchase order.",
+        )
+
+    result = db.execute(
+        update(PurchaseOrder)
+        .where(PurchaseOrder.id == po.id, PurchaseOrder.status == "SUBMITTED")
+        .values(status="REJECTED")
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only a SUBMITTED PO can be rejected (current status: '{po.status}').",
+        )
+
+    _record_history(
+        db,
+        po_id=po.id,
+        user=current_user,
+        action="REJECTED",
+        from_status="SUBMITTED",
+        to_status="REJECTED",
+        remark=reason,
+    )
+    db.commit()
+    logger.info("PO %s REJECTED by %s", po.po_number or po.id, current_user.username)
+    return _serialize_detail(db, _load_po(db, po.id))
+
+
 @router.get("/{po_id}/pdf")
 def get_po_pdf(
     po_id: str,
