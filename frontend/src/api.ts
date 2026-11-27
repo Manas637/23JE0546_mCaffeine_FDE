@@ -122,5 +122,8 @@ export const api = {
       body: JSON.stringify({ reason }),
     }),
 
+  deletePO: (id: string) =>
+    request<{ message: string }>(`/api/pos/${id}`, { method: 'DELETE' }),
+
   health: () => request<{ status: string; database: string }>('/health'),
 };

@@ -104,7 +104,12 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
   const isOwner = po.created_by === user.id;
   const isApprover = user.roles.includes('APPROVER');
   const canEdit = isOwner && (po.status === 'DRAFT' || po.status === 'REJECTED');
+  const canDiscard = isOwner && po.status === 'DRAFT';
   const canDecide = isApprover && !isOwner && po.status === 'SUBMITTED';
+  const latestRejection =
+    po.status === 'REJECTED'
+      ? [...po.action_history].reverse().find((h) => h.action === 'REJECTED')
+      : undefined;
 
   const issueFields = new Set(po.validation.issues.map((i) => i.field));
 
@@ -227,6 +232,22 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
     }
   }
 
+  async function handleDiscardDraft() {
+    if (!po) return;
+    if (!window.confirm('Discard this draft PO? This removes the draft and its uploaded PDF.')) {
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await api.deletePO(po.id);
+      onBack();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not discard draft.');
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 pb-12">
       <header className="bg-slate-900 text-white border-b border-slate-800">
@@ -293,6 +314,21 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
           </div>
         )}
 
+        {latestRejection && (
+          <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900 flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
+            <div>
+              <div className="font-bold">
+                Rejected by <span className="font-mono">{latestRejection.actor_username}</span> on{' '}
+                {formatTimestamp(latestRejection.created_at)}
+              </div>
+              <div className="mt-0.5">
+                Reason: {latestRejection.remark || 'No reason provided.'}
+              </div>
+            </div>
+          </div>
+        )}
+
         {po.extraction_notes && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
@@ -323,6 +359,9 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
               title="Original PO PDF"
               className="w-full h-[460px] border-0"
             />
+            <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500">
+              If your browser blocks embedded PDF previews, click &ldquo;Open Original PDF&rdquo; above.
+            </div>
           </section>
         )}
 
@@ -553,6 +592,17 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
                         <Send className="h-4 w-4" />
                         {po.status === 'REJECTED' ? 'Fix & Resubmit PO' : 'Submit for Approval'}
                       </button>
+                      {canDiscard && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleDiscardDraft}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-medium px-3 py-2 text-sm transition disabled:opacity-60 cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                          Discard Draft
+                        </button>
+                      )}
                     </div>
                   )}
 

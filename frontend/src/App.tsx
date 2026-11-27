@@ -5,10 +5,15 @@ import { LoginPage } from './components/LoginPage';
 import { PODetailView } from './components/PODetailView';
 import type { PODetail, User } from './types';
 
+function readPoIdFromHash(): string | null {
+  const match = window.location.hash.match(/^#\/pos\/([^/]+)$/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
 export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
-  const [selectedPoId, setSelectedPoId] = useState<string | null>(null);
+  const [selectedPoId, setSelectedPoId] = useState<string | null>(() => readPoIdFromHash());
   const [initialDetail, setInitialDetail] = useState<PODetail | undefined>(undefined);
 
   useEffect(() => {
@@ -17,6 +22,18 @@ export function App() {
       .then((u) => setUser(u))
       .catch(() => setUser(null))
       .finally(() => setCheckingSession(false));
+  }, []);
+
+  useEffect(() => {
+    function onHashChange() {
+      const nextId = readPoIdFromHash();
+      setSelectedPoId(nextId);
+      if (!nextId) {
+        setInitialDetail(undefined);
+      }
+    }
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
   async function handleLogout() {
@@ -28,6 +45,7 @@ export function App() {
     setUser(null);
     setSelectedPoId(null);
     setInitialDetail(undefined);
+    window.location.hash = '';
   }
 
   if (checkingSession) {
@@ -51,6 +69,7 @@ export function App() {
         onBack={() => {
           setSelectedPoId(null);
           setInitialDetail(undefined);
+          window.location.hash = '';
         }}
       />
     );
@@ -62,6 +81,7 @@ export function App() {
       onOpenPO={(id, detail) => {
         setInitialDetail(detail);
         setSelectedPoId(id);
+        window.location.hash = `#/pos/${encodeURIComponent(id)}`;
       }}
       onLogout={handleLogout}
     />
