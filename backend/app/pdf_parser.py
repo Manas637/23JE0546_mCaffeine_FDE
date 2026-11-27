@@ -144,6 +144,62 @@ def _extract_words_from_text_layer(doc: fitz.Document) -> tuple[list[WordBox], f
     return words, page_width
 
 
+def _configure_tesseract() -> str | None:
+    settings = get_settings()
+    if settings.tesseract_cmd:
+        pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+        return settings.tesseract_cmd
+    found = shutil.which("tesseract")
+    if found:
+        pytesseract.pytesseract.tesseract_cmd = found
+        return found
+    win_default = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if os.path.exists(win_default):
+        pytesseract.pytesseract.tesseract_cmd = win_default
+        return win_default
+    return None
+
+
+def _extract_words_via_ocr(doc: fitz.Document) -> tuple[list[WordBox], str, float]:
+    tess_cmd = _configure_tesseract()
+    if not tess_cmd:
+        raise RuntimeError("Tesseract OCR binary is not installed on this server.")
+
+    words: list[WordBox] = []
+    text_parts: list[str] = []
+    page_width = 595.0
+
+    for page_idx, page in enumerate(doc):
+        pix = page.get_pixmap(dpi=250)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        if page_idx == 0:
+            page_width = float(pix.width)
+
+        data = pytesseract.image_to_data(img, output_type=Output.DICT)
+        n = len(data["text"])
+        page_tokens: list[str] = []
+        for i in range(n):
+            txt = str(data["text"][i]).strip()
+            if not txt:
+                continue
+            conf_raw = data["conf"][i]
+            try:
+                conf = float(conf_raw)
+            except (ValueError, TypeError):
+                conf = 0.0
+            if conf < 15:
+                continue
+            x0 = float(data["left"][i])
+            y0 = float(data["top"][i])
+            w = float(data["width"][i])
+            h = float(data["height"][i])
+            words.append(WordBox(x0=x0, y0=y0, x1=x0 + w, y1=y0 + h, text=txt, page=page_idx))
+            page_tokens.append(txt)
+        text_parts.append(" ".join(page_tokens))
+
+    return words, "\n".join(text_parts), page_width
+
+
 def _extract_header_fields(
     lines: list[list[WordBox]],
     page_width: float,
@@ -407,7 +463,8 @@ def _extract_line_items(
 
 
 def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
-    """Extract PO header, totals, and line items from a digital PDF text layer."""
+    """Extract PO header, totals, and line items from a PDF, falling back to OCR if enabled."""
+    settings = get_settings()
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
@@ -426,7 +483,7 @@ def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
         )
 
     raw_text = "\n".join(page.get_text("text") for page in doc)
-    text_ok, _ = is_text_readable(raw_text)
+    text_ok, reason = is_text_readable(raw_text)
 
     if text_ok:
         words, page_width = _extract_words_from_text_layer(doc)
@@ -448,6 +505,35 @@ def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
             readable=True,
             notes=None if line_items else "Header extracted; line-item table could not be parsed automatically.",
         )
+
+    # Text layer is missing or garbled -> attempt OCR if enabled
+    if settings.enable_ocr:
+        try:
+            ocr_words, ocr_text, page_width = _extract_words_via_ocr(doc)
+            ocr_ok, ocr_reason = is_text_readable(ocr_text)
+            if ocr_ok:
+                # 250 DPI image coordinates are ~3.5x larger than PDF points -> ~14px y tolerance
+                lines = _group_words_into_lines(ocr_words, y_tolerance=14.0)
+                po_number, po_date, vendor_name, doc_total = _extract_header_fields(lines, page_width)
+                header_idx, bounds = _find_table_columns(lines)
+                line_items = (
+                    _extract_line_items(lines, header_idx, bounds)
+                    if header_idx is not None
+                    else []
+                )
+                return ParsedPOResult(
+                    po_number=po_number,
+                    po_date=po_date,
+                    vendor_name=vendor_name,
+                    document_total_paise=doc_total,
+                    line_items=line_items,
+                    extraction_method="ocr",
+                    readable=True,
+                    notes=f"Text layer unreadable ({reason}). Extracted using OCR.",
+                )
+            logger.info("OCR text not readable: %s", ocr_reason)
+        except Exception as exc:
+            logger.warning("OCR extraction unavailable or failed: %s", exc)
 
     return ParsedPOResult(
         extraction_method="manual",
