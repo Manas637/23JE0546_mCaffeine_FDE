@@ -386,3 +386,137 @@ def test_production_settings_fail_fast(monkeypatch):
     )
     assert valid.is_production is True
 
+
+def test_supabase_storage_strips_rest_v1_prefix_and_preserves_signed_urls(monkeypatch):
+    import httpx
+    from app.config import Settings
+    from app.storage import SupabaseStorageClient
+
+    fake_settings = Settings(
+        _env_file=None,
+        testing=False,
+        supabase_url="https://demo-proj.supabase.co/rest/v1/",
+        supabase_service_role_key="service-role-test-key",
+        supabase_storage_bucket="po-pdfs",
+    )
+    sc = SupabaseStorageClient()
+    monkeypatch.setattr(sc, "settings", fake_settings)
+
+    recorded_calls: list[tuple[str, str, dict]] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data=None, content: bytes = b""):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = content
+            self.text = ""
+
+        def json(self):
+            return self._json
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, content=None, json=None):
+            recorded_calls.append(("POST", url, headers or {}))
+            if "/object/sign/" in url:
+                return FakeResp(200, json_data={"signedURL": "/object/sign/po-pdfs/pos/u1/test.pdf?token=abc"})
+            return FakeResp(200, json_data={"Key": "po-pdfs/pos/u1/test.pdf"})
+
+        def get(self, url, headers=None):
+            recorded_calls.append(("GET", url, headers or {}))
+            return FakeResp(200, content=b"%PDF-1.4\n")
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    key = sc.build_object_key("user-1", "sample.pdf")
+    assert key.startswith("pos/user-1/") and key.endswith("_sample.pdf")
+
+    sc.upload_pdf(key, b"%PDF-1.4\n")
+    signed_url = sc.create_signed_url(key, expires_in=300)
+    downloaded = sc.download_pdf(key)
+
+    assert downloaded == b"%PDF-1.4\n"
+    assert signed_url == "https://demo-proj.supabase.co/storage/v1/object/sign/po-pdfs/pos/u1/test.pdf?token=abc"
+
+    expected_object_url = f"https://demo-proj.supabase.co/storage/v1/object/po-pdfs/{key}"
+    expected_sign_url = f"https://demo-proj.supabase.co/storage/v1/object/sign/po-pdfs/{key}"
+
+    assert recorded_calls[0][0] == "POST" and recorded_calls[0][1] == expected_object_url
+    assert recorded_calls[0][2]["Authorization"] == "Bearer service-role-test-key"
+    assert recorded_calls[0][2]["apikey"] == "service-role-test-key"
+    assert recorded_calls[1][0] == "POST" and recorded_calls[1][1] == expected_sign_url
+    assert recorded_calls[2][0] == "GET" and recorded_calls[2][1] == expected_object_url
+    assert all("/rest/v1" not in call[1] for call in recorded_calls)
+
+
+def test_quantity_formatted_without_scientific_notation():
+    from decimal import Decimal
+    from app.validation import format_quantity
+
+    assert format_quantity(Decimal("500.000")) == "500"
+    assert format_quantity(Decimal("300.000")) == "300"
+    assert format_quantity(Decimal("200.000")) == "200"
+    assert format_quantity(Decimal("150.000")) == "150"
+    assert format_quantity(Decimal("400.000")) == "400"
+    assert format_quantity(Decimal("5E+2")) == "500"
+    assert format_quantity(Decimal("1.5E+2")) == "150"
+    assert format_quantity(Decimal("12.500")) == "12.5"
+    assert format_quantity(Decimal("0.125")) == "0.125"
+
+    # End-to-end API create, read (editable & submitted read-only), and edit with fractional + integer quantities
+    c1 = login_headers("creator1", "Creator1@2026")
+    a1 = login_headers("approver1", "Approver1@2026")
+    create_resp = client.post(
+        "/api/pos",
+        headers=c1,
+        json={
+            "po_number": "PO-2026-500",
+            "po_date": "15-11-2026",
+            "vendor_name": "Scale Vendor",
+            "document_total": "149450.00",
+            "line_items": [
+                {"sku": "MC-001", "description": "Item 1", "quantity": "500.000", "unit_price": "120.00", "line_total": "60000.00"},
+                {"sku": "MC-014", "description": "Item 2", "quantity": "300.000", "unit_price": "95.00", "line_total": "28500.00"},
+                {"sku": "HY-203", "description": "Item 3", "quantity": "200.000", "unit_price": "180.00", "line_total": "36000.00"},
+                {"sku": "MC-027", "description": "Item 4", "quantity": "150.000", "unit_price": "150.00", "line_total": "22500.00"},
+                {"sku": "MC-999", "description": "Frac", "quantity": "12.250", "unit_price": "200.00", "line_total": "2450.00"},
+            ],
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    po = create_resp.json()
+    assert [li["quantity"] for li in po["line_items"]] == ["500", "300", "200", "150", "12.25"]
+    assert po["calculated_total"] == "149450.00"
+    assert po["validation"]["can_submit"] is True
+
+    # Edit a quantity and submit -> approver read-only view also shows normal decimal notation
+    edit_resp = client.put(
+        f"/api/pos/{po['id']}",
+        headers=c1,
+        json={
+            "po_number": "PO-2026-500",
+            "po_date": "15-11-2026",
+            "vendor_name": "Scale Vendor",
+            "document_total": "150000.00",
+            "line_items": [
+                {"sku": "MC-001", "description": "Item 1", "quantity": "400", "unit_price": "120.00", "line_total": "48000.00"},
+                {"sku": "MC-014", "description": "Item 2", "quantity": "1020.00", "unit_price": "100.00", "line_total": "102000.00"},
+            ],
+        },
+    )
+    assert edit_resp.status_code == 200
+    assert [li["quantity"] for li in edit_resp.json()["line_items"]] == ["400", "1020"]
+
+    assert client.post(f"/api/pos/{po['id']}/submit", headers=c1).status_code == 200
+    ro = client.get(f"/api/pos/{po['id']}", headers=a1).json()
+    assert [li["quantity"] for li in ro["line_items"]] == ["400", "1020"]
+    assert ro["calculated_total"] == "150000.00"
+

@@ -2,6 +2,7 @@ import os
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -35,7 +36,18 @@ class SupabaseStorageClient:
         }
 
     def _base_url(self) -> str:
-        return self.settings.supabase_url.strip().rstrip("/")
+        raw = self.settings.supabase_url.strip()
+        parts = urlsplit(raw)
+        if not parts.scheme or not parts.netloc:
+            raise StorageError("Invalid SUPABASE_URL: expected https://<project-ref>.supabase.co")
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if parts.path and parts.path != "/":
+            logger.warning(
+                "SUPABASE_URL included path %r; stripping path so Storage API uses project origin %s.",
+                parts.path,
+                origin,
+            )
+        return origin
 
     def _bucket(self) -> str:
         return self.settings.supabase_storage_bucket.strip()
@@ -107,9 +119,12 @@ class SupabaseStorageClient:
                 return None
             if signed_path.startswith("http"):
                 return signed_path
+            base_url = self._base_url()
             if signed_path.startswith("/storage/v1"):
-                return f"{self._base_url()}{signed_path}"
-            return f"{self._base_url()}/storage/v1{signed_path}"
+                return f"{base_url}{signed_path}"
+            if not signed_path.startswith("/"):
+                signed_path = "/" + signed_path
+            return f"{base_url}/storage/v1{signed_path}"
         except httpx.HTTPError as exc:
             logger.error("Supabase Storage network error on sign: %s", exc)
             return None

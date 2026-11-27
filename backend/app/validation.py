@@ -13,6 +13,14 @@ from app.schemas import (
 TOLERANCE_PAISE = 100  # ₹1 tolerance = 100 paise
 
 
+def format_quantity(qty: Decimal) -> str:
+    """Format a Decimal quantity in normal fixed-point notation (never scientific notation)."""
+    fixed = f"{qty:f}"
+    if "." in fixed:
+        fixed = fixed.rstrip("0").rstrip(".")
+    return "0" if fixed in {"", "-0"} else fixed
+
+
 def compute_line_expected_paise(quantity: Decimal, unit_price_paise: int) -> int:
     expected = (quantity * Decimal(unit_price_paise)).quantize(
         Decimal("1"), rounding=ROUND_HALF_UP
@@ -125,7 +133,7 @@ def validate_purchase_order(
                 line_order=item.line_order,
                 sku=item.sku,
                 description=item.description,
-                quantity=str(qty.normalize()) if qty == qty.to_integral() else str(qty),
+                quantity=format_quantity(qty),
                 unit_price_paise=unit_p,
                 unit_price=paise_to_rupees_str(unit_p) or "0.00",
                 line_total_paise=line_t,
