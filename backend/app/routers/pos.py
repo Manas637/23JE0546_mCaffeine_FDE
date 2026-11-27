@@ -1,3 +1,5 @@
+import os
+import re
 from decimal import Decimal
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from fastapi.responses import RedirectResponse
@@ -96,13 +98,46 @@ def _serialize_list_item(po: PurchaseOrder) -> POListItemOut:
     )
 
 
+def _extract_persisted_duplicate_po(extraction_notes: str | None) -> str | None:
+    if not extraction_notes:
+        return None
+    m = re.search(r"Duplicate PO detected:\s*'([^']+)'\s*already exists", extraction_notes)
+    return m.group(1).strip() if m else None
+
+
+def _strip_duplicate_note(extraction_notes: str | None) -> str | None:
+    if not extraction_notes:
+        return None
+    parts = [
+        part.strip()
+        for part in extraction_notes.split("|")
+        if part.strip() and not part.strip().startswith("Duplicate PO detected:")
+    ]
+    return " | ".join(parts) if parts else None
+
+
+def _safe_pdf_filename(raw_name: str | None) -> str:
+    base = os.path.basename((raw_name or "purchase_order.pdf").replace("\\", "/"))
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
+    if not cleaned:
+        cleaned = "purchase_order"
+    if not cleaned.lower().endswith(".pdf"):
+        cleaned += ".pdf"
+    return cleaned
+
+
 def _serialize_detail(
     db: Session,
     po: PurchaseOrder,
     attempted_duplicate_po: str | None = None,
 ) -> PODetailOut:
+    persisted_dup = (
+        attempted_duplicate_po
+        if attempted_duplicate_po is not None
+        else (_extract_persisted_duplicate_po(po.extraction_notes) if po.po_number is None else None)
+    )
     summary, line_items_out = validate_purchase_order(
-        db, po, override_attempted_po_number=attempted_duplicate_po
+        db, po, override_attempted_po_number=persisted_dup
     )
     history_out = [
         ActionHistoryOut(
@@ -221,7 +256,12 @@ async def upload_po_pdf(
 
     settings = get_settings()
     filename = file.filename or "purchase_order.pdf"
-    if not filename.lower().endswith(".pdf") and file.content_type not in (
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files (.pdf) are supported.",
+        )
+    if file.content_type and file.content_type not in (
         "application/pdf",
         "application/octet-stream",
     ):
@@ -230,17 +270,28 @@ async def upload_po_pdf(
             detail="Only PDF files are supported.",
         )
 
-    pdf_bytes = await file.read()
-    if len(pdf_bytes) == 0:
+    max_bytes = settings.max_pdf_size_bytes
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="PDF exceeds the maximum allowed size of 5 MB.",
+            )
+        chunks.append(chunk)
+
+    if total_size == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded PDF is empty.",
         )
-    if len(pdf_bytes) > settings.max_pdf_size_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="PDF exceeds the maximum allowed size of 5 MB.",
-        )
+
+    pdf_bytes = b"".join(chunks)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -457,6 +508,8 @@ def update_po(
     try:
         _apply_po_fields(po, body)
         _replace_line_items(db, po, body)
+        if po.po_number:
+            po.extraction_notes = _strip_duplicate_note(po.extraction_notes)
         db.flush()
     except IntegrityError:
         db.rollback()
@@ -667,9 +720,39 @@ def get_po_pdf(
             detail="Could not load original PDF from storage.",
         )
 
-    filename = po.pdf_filename or "purchase_order.pdf"
+    filename = _safe_pdf_filename(po.pdf_filename)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{filename}"'},
     )
+
+
+@router.delete("/{po_id}")
+def discard_draft_po(
+    po_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allow a creator to discard their own DRAFT PO (never SUBMITTED/APPROVED/REJECTED)."""
+    po = _load_po(db, po_id)
+    if po.created_by != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the PO creator can discard this draft.",
+        )
+    if po.status != "DRAFT":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only DRAFT purchase orders can be discarded (current status: '{po.status}').",
+        )
+
+    storage_key = po.pdf_storage_key
+    db.delete(po)
+    db.commit()
+
+    if storage_key:
+        storage_client.delete_pdf(storage_key)
+
+    logger.info("Draft PO %s discarded by %s", po_id, current_user.username)
+    return {"message": "Draft discarded."}

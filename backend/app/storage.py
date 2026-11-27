@@ -155,5 +155,28 @@ class SupabaseStorageClient:
             logger.error("Supabase Storage network error on download: %s", exc)
             raise StorageError("Could not reach object storage service.") from exc
 
+    def delete_pdf(self, object_key: str) -> None:
+        if self.settings.testing:
+            path = self._local_test_path(object_key)
+            if path.exists():
+                path.unlink()
+            return
+
+        if not self.is_configured:
+            return
+
+        url = f"{self._base_url()}/storage/v1/object/{self._bucket()}/{object_key}"
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.delete(url, headers=self._headers())
+            if resp.status_code not in (200, 204, 404):
+                logger.warning(
+                    "Supabase Storage delete returned status=%s body=%s",
+                    resp.status_code,
+                    resp.text[:200],
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("Supabase Storage network error on delete: %s", exc)
+
 
 storage_client = SupabaseStorageClient()

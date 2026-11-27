@@ -520,3 +520,185 @@ def test_quantity_formatted_without_scientific_notation():
     assert [li["quantity"] for li in ro["line_items"]] == ["400", "1020"]
     assert ro["calculated_total"] == "150000.00"
 
+
+def test_pdf_upload_validation_empty_nonpdf_extension_and_size_limit(monkeypatch):
+    from app.config import get_settings
+
+    c1 = login_headers("creator1", "Creator1@2026")
+    a1 = login_headers("approver1", "Approver1@2026")
+
+    # Approver without CREATOR role cannot upload
+    r_role = client.post(
+        "/api/pos/upload",
+        headers=a1,
+        files={"file": ("test.pdf", b"%PDF-1.4\n", "application/pdf")},
+    )
+    assert r_role.status_code == 403
+
+    # Empty file -> 400
+    r_empty = client.post(
+        "/api/pos/upload",
+        headers=c1,
+        files={"file": ("empty.pdf", b"", "application/pdf")},
+    )
+    assert r_empty.status_code == 400
+
+    # Non-PDF bytes with .pdf extension -> 400
+    r_sig = client.post(
+        "/api/pos/upload",
+        headers=c1,
+        files={"file": ("fake.pdf", b"NOT_A_PDF_CONTENT", "application/pdf")},
+    )
+    assert r_sig.status_code == 400
+
+    # Valid %PDF signature with invalid extension (even with application/pdf mime) -> 400
+    r_ext = client.post(
+        "/api/pos/upload",
+        headers=c1,
+        files={"file": ("payload.txt", b"%PDF-1.4\nvalid-header", "application/pdf")},
+    )
+    assert r_ext.status_code == 400
+
+    # File exceeding MAX_PDF_SIZE_BYTES -> 413
+    settings = get_settings()
+    monkeypatch.setattr(settings, "max_pdf_size_bytes", 1024)
+    oversized = b"%PDF-1.4\n" + (b"A" * 2048)
+    r_big = client.post(
+        "/api/pos/upload",
+        headers=c1,
+        files={"file": ("too_big.pdf", oversized, "application/pdf")},
+    )
+    assert r_big.status_code == 413
+
+    # Valid PDF within limit still uploads cleanly -> 201
+    monkeypatch.setattr(settings, "max_pdf_size_bytes", 5 * 1024 * 1024)
+    with open(SAMPLES_DIR / "sample_1_digital.pdf", "rb") as f:
+        r_ok = client.post(
+            "/api/pos/upload",
+            headers=c1,
+            files={"file": ("sample_1_digital.pdf", f, "application/pdf")},
+        )
+    assert r_ok.status_code == 201
+    assert r_ok.json()["po_number"] == "PO-2026-001"
+
+
+def test_duplicate_po_persists_across_reload_and_clears_when_fixed():
+    c1 = login_headers("creator1", "Creator1@2026")
+    c2 = login_headers("creator2", "Creator2@2026")
+
+    with open(SAMPLES_DIR / "sample_1_digital.pdf", "rb") as f:
+        r1 = client.post("/api/pos/upload", headers=c1, files={"file": ("sample_1.pdf", f, "application/pdf")})
+    assert r1.status_code == 201
+
+    with open(SAMPLES_DIR / "sample_3_resent.pdf", "rb") as f:
+        r3 = client.post("/api/pos/upload", headers=c2, files={"file": ("sample_3.pdf", f, "application/pdf")})
+    assert r3.status_code == 201
+    d3_id = r3.json()["id"]
+
+    # Reloading via GET must preserve DUPLICATE_PO_NUMBER instead of degrading to REQUIRED_PO_NUMBER
+    reloaded = client.get(f"/api/pos/{d3_id}", headers=c2)
+    assert reloaded.status_code == 200
+    v = reloaded.json()["validation"]
+    assert v["no_duplicate_po_number"] is False
+    assert any(i["code"] == "DUPLICATE_PO_NUMBER" for i in v["issues"])
+
+    # Fixing PO number to a unique value clears duplicate issue and note
+    fixed = client.put(
+        f"/api/pos/{d3_id}",
+        headers=c2,
+        json={
+            "po_number": "PO-2026-001-FIXED",
+            "po_date": "15-11-2026",
+            "vendor_name": "ABC Industries",
+            "document_total": "254200.00",
+            "line_items": [
+                {"sku": "MC-001", "description": "Body Wash 200ml", "quantity": "500", "unit_price": "120.00", "line_total": "60000.00"},
+                {"sku": "MC-014", "description": "Coffee Face Scrub 100g", "quantity": "300", "unit_price": "95.00", "line_total": "28500.00"},
+                {"sku": "HY-203", "description": "Sunscreen SPF50 50ml", "quantity": "200", "unit_price": "180.00", "line_total": "36000.00"},
+                {"sku": "MC-027", "description": "Coffee Body Scrub", "quantity": "150", "unit_price": "210.00", "line_total": "31500.00"},
+                {"sku": "HY-118", "description": "Vitamin C Face Serum 30ml", "quantity": "400", "unit_price": "245.50", "line_total": "98200.00"},
+            ],
+        },
+    )
+    assert fixed.status_code == 200
+    assert fixed.json()["validation"]["can_submit"] is True
+    assert "Duplicate PO detected" not in (fixed.json()["extraction_notes"] or "")
+
+
+def test_content_disposition_filename_sanitized_and_discard_draft_rules():
+    c1 = login_headers("creator1", "Creator1@2026")
+    c2 = login_headers("creator2", "Creator2@2026")
+    a1 = login_headers("approver1", "Approver1@2026")
+
+    # Malicious quotes/CRLF/path in filename must be sanitized in Content-Disposition
+    with open(SAMPLES_DIR / "sample_1_digital.pdf", "rb") as f:
+        r_up = client.post(
+            "/api/pos/upload",
+            headers=c1,
+            files={"file": ('../../evil"\r\n;test.pdf', f, "application/pdf")},
+        )
+    assert r_up.status_code == 201
+    po_id = r_up.json()["id"]
+
+    r_pdf = client.get(f"/api/pos/{po_id}/pdf", headers=c1)
+    assert r_pdf.status_code == 200
+    disp = r_pdf.headers.get("content-disposition", "")
+    assert "\r" not in disp and "\n" not in disp and ".." not in disp
+    assert disp.startswith('inline; filename="') and disp.endswith('.pdf"')
+
+    # Creator2 cannot discard Creator1's draft -> 403
+    assert client.delete(f"/api/pos/{po_id}", headers=c2).status_code == 403
+
+    # Submit -> Creator1 cannot discard a SUBMITTED PO -> 409
+    assert client.post(f"/api/pos/{po_id}/submit", headers=c1).status_code == 200
+    assert client.delete(f"/api/pos/{po_id}", headers=c1).status_code == 409
+
+    # Reject -> Creator1 cannot discard a REJECTED PO -> 409
+    assert client.post(f"/api/pos/{po_id}/reject", headers=a1, json={"reason": "Fix price"}).status_code == 200
+    assert client.delete(f"/api/pos/{po_id}", headers=c1).status_code == 409
+
+    # Fresh DRAFT can be discarded by owner -> 200, then 404
+    r_draft = client.post(
+        "/api/pos",
+        headers=c1,
+        json={"po_number": "PO-TEMP-DEL", "po_date": "15-11-2026", "vendor_name": "Temp", "document_total": "100", "line_items": []},
+    )
+    draft_id = r_draft.json()["id"]
+    assert client.delete(f"/api/pos/{draft_id}", headers=c1).status_code == 200
+    assert client.get(f"/api/pos/{draft_id}", headers=c1).status_code == 404
+
+
+def test_expired_jwt_submit_ownership_and_storage_failure(monkeypatch):
+    from app.storage import StorageError, storage_client
+
+    c1 = login_headers("creator1", "Creator1@2026")
+    c2 = login_headers("creator2", "Creator2@2026")
+
+    # Tampered JWT -> 401
+    assert client.get("/api/pos", headers={"Authorization": "Bearer invalid.jwt.token"}).status_code == 401
+
+    # Creator2 cannot submit Creator1's draft -> 403
+    r = client.post(
+        "/api/pos",
+        headers=c1,
+        json={
+            "po_number": "PO-2026-777",
+            "po_date": "15-11-2026",
+            "vendor_name": "V1",
+            "document_total": "100",
+            "line_items": [{"sku": "S", "description": "D", "quantity": 1, "unit_price": "100", "line_total": "100"}],
+        },
+    )
+    po_id = r.json()["id"]
+    assert client.post(f"/api/pos/{po_id}/submit", headers=c2).status_code == 403
+
+    # Storage failure on upload -> friendly 502 error without stack trace
+    def fail_upload(*args, **kwargs):
+        raise StorageError("Object storage down")
+
+    monkeypatch.setattr(storage_client, "upload_pdf", fail_upload)
+    with open(SAMPLES_DIR / "sample_1_digital.pdf", "rb") as f:
+        r_fail = client.post("/api/pos/upload", headers=c1, files={"file": ("s1.pdf", f, "application/pdf")})
+    assert r_fail.status_code == 502
+    assert "Traceback" not in r_fail.text
+
