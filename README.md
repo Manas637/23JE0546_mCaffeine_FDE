@@ -1,0 +1,127 @@
+# PEP Brands Purchase Order (PO) Approval Portal
+
+- **Admission Number:** `23JE0546`
+- **Full Name:** `Manas`
+- **Live URL:** `<Pending Deployment — see Deployment section below>`
+
+---
+
+## 1. Overview & Implemented Scope
+
+This internal web application replaces PEP Brands' (mCaffeine & HYPHEN) manual inbox-and-spreadsheet Purchase Order workflow with a server-enforced approval portal, PostgreSQL persistence, private object storage for original PDFs, and automated PO extraction.
+
+### Completed Parts
+- **Core A (Compulsory):** Username/email + password login with Argon2id hashing (`argon2-cffi`), JWT sessions (`HttpOnly` cookie + Bearer header), strict server-side role & ownership checks, atomic `DRAFT -> SUBMITTED -> APPROVED / REJECTED -> SUBMITTED` transitions, and an append-only action history audit log.
+- **Core B (Compulsory):** Public Docker deployment configuration (`Dockerfile`, `.dockerignore`, and `render.yaml`), PostgreSQL schema with DB-level `UNIQUE` constraint on `po_number`, PgBouncer Transaction Pooler compatibility (`prepare_threshold=None`), fail-fast production environment validation, Supabase Storage private bucket integration with signed URLs, `/health` DB probe, timestamped structured logs without exposing stack traces, and `.env.example`.
+- **Part 1 — L1 & L2 (Digital PDFs):** Reads digital PDF text layers (up to 5 MB), extracts header fields (`PO Number`, `PO Date` stored as ISO `YYYY-MM-DD` and displayed as `DD-MM-YYYY`, `Vendor`, `PO Total`) and line-item tables (including multi-line wrapped descriptions), runs all 5 server-side checks, highlights failed fields in an editable review form, and saves/displays `extraction_method`.
+- **Optional OCR Challenge (`sample_4_garbled.pdf`):** Automatically detects garbled/missing text layers and runs Tesseract OCR at 250 DPI (`extraction_method = "ocr"`), handling the boxed header grid, `Purchase Order No.` / `Order Date` labels, `Sr.` column, `Rs.` amounts, and `Grand Total` line, then runs all 5 server-side validation checks. When OCR is disabled (`ENABLE_OCR=false`), garbled/scanned PDFs cleanly fall back to `manual` entry without polluting the form with garbage.
+
+---
+
+## 2. Test Logins
+
+Seeded automatically on startup by `backend/app/seed.py`:
+
+| Username | Email | Password | Role(s) | Purpose |
+|---|---|---|---|---|
+| `creator1` | `creator1@pepbrands.internal` | `Creator1@2026` | `CREATOR` | Uploads/creates POs and submits for approval |
+| `creator2` | `creator2@pepbrands.internal` | `Creator2@2026` | `CREATOR` | Verifies creators cannot view or edit each other's POs |
+| `approver1` | `approver1@pepbrands.internal` | `Approver1@2026` | `APPROVER` | Reviews `SUBMITTED` POs and approves or rejects with reason |
+| `lead1` | `lead1@pepbrands.internal` | `Lead1@2026` | `CREATOR`, `APPROVER` | Verifies nobody can approve or reject their own PO |
+
+---
+
+## 3. Architecture & Request Journey
+
+```mermaid
+flowchart LR
+    B["Browser (React + Vite SPA)"] -->|"1. HTTPS + HttpOnly Cookie / Bearer JWT"| API["FastAPI Backend (Docker / Render / HF Spaces)"]
+    API -->|"2. Upload original PDF (private bucket)"| ST["Supabase Storage (po-pdfs)"]
+    API -->|"3. Parse text layer (PyMuPDF) / OCR (Tesseract)"| PARSER["PDF Parser & Server Checks"]
+    PARSER -->|"4. Persist PO, line items, history (paise & ISO dates)"| DB[("Supabase PostgreSQL")]
+    API -->|"5. JSON Draft + Validation Summary"| B
+```
+
+### Upload Request Journey (`POST /api/pos/upload`)
+1. **Browser:** Creator selects a PDF (`<= 5 MB`) and clicks **Upload PO PDF**; `frontend/src/api.ts` sends `multipart/form-data` with session cookie credentials to `POST /api/pos/upload`.
+2. **Backend Auth & Validation:** FastAPI validates the JWT session (`get_current_user`), verifies the `CREATOR` role, checks file size (`<= 5 MB`) and `%PDF` header bytes.
+3. **Object Storage:** `SupabaseStorageClient.upload_pdf` streams the raw PDF bytes into the private `po-pdfs` bucket under `pos/<user_id>/<uuid>_<filename>` (never written to the server disk).
+4. **Extraction & Checks:** `parse_po_pdf` inspects the text layer with PyMuPDF (`fitz`). If readable (`text_layer`), it groups word bounding boxes into rows/columns to extract header + line items (merging wrapped descriptions). If empty or garbled, it renders pages at 250 DPI and runs Tesseract OCR (`ocr`), or falls back to `manual` entry if unreadable/OCR disabled.
+5. **Database:** `PurchaseOrder`, `POLineItem` (money stored as integer paise, dates as ISO `YYYY-MM-DD`), and `POActionHistory` (`CREATED`) are persisted in PostgreSQL. If the extracted `po_number` collides with the DB `UNIQUE` constraint, the draft is saved with `po_number = NULL` and a `DUPLICATE_PO_NUMBER` validation error is flagged without leaking the existing PO's owner or contents.
+6. **Response:** The backend returns the `PODetailOut` JSON with server validation flags (`can_submit`, per-field issues), and the browser opens the editable review form with failed fields highlighted in red.
+
+---
+
+## 4. Readable vs. Unreadable PDF Detection & OCR
+
+- **How readability is decided (`is_text_readable` in `backend/app/pdf_parser.py`):**
+  1. Require at least 25 non-whitespace characters (catches pure image scans).
+  2. Compute `allowed_ratio` (standard printable ASCII + `₹`) and `alnum_ratio` (ASCII alphanumeric characters).
+  3. Count recognized PO domain keywords (`purchase`, `order`, `po`, `vendor`, `supplier`, `qty`, `quantity`, `total`, `amount`, `date`, `sku`, `description`, `rate`, `price`, `item`).
+  4. If `allowed_ratio < 0.85` or `alnum_ratio < 0.45` or `keyword_hits < 2`, the text layer is classified as **garbled** (as happens on `sample_4_garbled.pdf`, where `allowed_ratio ≈ 0.11` and `keyword_hits = 0`).
+- **How Optional OCR works (`_extract_words_via_ocr`):**
+  - Renders each page to a 250 DPI RGB image via PyMuPDF and extracts word-level bounding boxes via `pytesseract.image_to_data`.
+  - Feeds the OCR `WordBox` list through the exact same layout-aware header & dynamic column table parser and the exact same 5 server-side validation checks.
+- **Where OCR can fail:**
+  - Heavily skewed/rotated phone photos without deskewing, low-contrast thermal prints, handwritten notes, or multi-column tables with missing grid alignment. In those cases, the user can edit any misread field directly in the review form or enter details manually, and server math checks catch misread digits (`8` vs `3`, `0` vs `O`) before submission.
+
+---
+
+## 5. Authorization Rules & Status Codes (`401` / `403` / `404` / `409`)
+
+- **`401 Unauthorized`:** Missing, malformed, or expired JWT cookie/Bearer token (`backend/app/auth.py:73-100`, `get_current_user`).
+- **`403 Forbidden` (chosen over `404` for unauthorized access):**
+  - Why `403`: Primary keys are non-sequential UUIDs (preventing ID enumeration), and returning `403` gives clear, auditable RBAC error responses during internal testing and API verification.
+  - Only `CREATOR` can upload or create POs (`backend/app/routers/pos.py:216-220`, `340-344`).
+  - Creators can only open, edit, or submit their own POs (`_assert_can_view_po` at `backend/app/routers/pos.py:51-61`, `_assert_can_edit_po` at `64-74`, `submit_po` at `488-492`).
+  - Approvers cannot view other creators' `DRAFT`s (`56-61`), cannot edit PO contents (`65-69`), and cannot approve/reject POs they created (`approve_po` at `557-561`, `reject_po` at `611-615`).
+  - Only `APPROVER` can approve or reject (`approve_po` at `550-554`, `reject_po` at `597-601`).
+- **`404 Not Found`:** PO UUID does not exist in the database (`_load_po` at `backend/app/routers/pos.py:33-48`).
+- **`409 Conflict`:** Duplicate `po_number` hitting the DB unique constraint (`356-361`, `461-466`, `500-504`), editing a locked (`SUBMITTED`/`APPROVED`) PO (`70-74`), or approving/rejecting a non-`SUBMITTED` PO via atomic `UPDATE ... WHERE id = ? AND status = 'SUBMITTED'` (`564-574`, `617-627`).
+
+---
+
+## 6. Key Decisions, Libraries & Messiness Handled
+
+- **Backend:** FastAPI, SQLAlchemy 2.0, `psycopg` (PostgreSQL), `argon2-cffi` (Argon2id password hashing), `PyJWT`, `PyMuPDF` (`fitz`), `pytesseract`, `httpx`.
+- **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS v4, `lucide-react` (built into `backend/static/` so API and UI share one origin with `HttpOnly` cookies and zero CORS issues).
+- **Money & Dates:** All monetary amounts are parsed from `₹`, `Rs.`, `INR`, and Indian comma formats (`1,24,500.00`) into exact integer **paise** (`BIGINT`); floats are never used for currency. Dates accept `DD-MM-YYYY`, `DD/MM/YYYY`, `DD.MM.YYYY`, `DD Mon YYYY`, and ISO `YYYY-MM-DD`, stored as SQL `DATE` (`YYYY-MM-DD`) and rendered as `DD-MM-YYYY`.
+- **Messiness handled:** Multi-line wrapped item descriptions (`sample_1` / `sample_3`), varying header labels (`PO Number`, `P.O. #`, `Purchase Order No.`, `Order Date`, `PO Date`, `Vendor`, `SUPPLIER`), extra `Sr.` column (`sample_4`), and garbled font encodings (`sample_4`).
+
+### Known Limitations & Next Steps
+- Line-item tables spanning across multiple pages with repeated headers are not yet merged across page boundaries.
+- Taxes/GST/freight summary lines between subtotal and grand total are not modeled as separate fields yet.
+- Next steps: add Alembic versioned migrations, OpenCV/PIL deskewing before OCR for tilted phone scans, and automated Playwright E2E browser tests.
+
+---
+
+## 7. Run Locally & Test
+
+### Prerequisites
+- Python 3.12+ (or 3.14), Node.js 20+, and optional `tesseract-ocr` on `PATH` (or `TESSERACT_CMD` in `.env`).
+
+### Setup & Run
+```bash
+# 1. Configure environment
+cp .env.example .env
+
+# 2. Backend
+python -m venv .venv
+# Windows: .venv\Scripts\activate  |  Linux/macOS: source .venv/bin/activate
+pip install -r backend/requirements.txt
+
+# 3. Frontend build (serves from FastAPI)
+cd frontend
+npm install
+npm run build
+cd ..
+
+# 4. Run server (auto-creates tables & seeds the 4 test users)
+PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+### Run Tests
+```bash
+.venv\Scripts\python.exe -m pytest backend/tests -v
+```
+All 11 tests (using portable fixtures in `backend/tests/fixtures/`) cover `/health` (200 & 503), `401` unauthenticated checks, creator isolation, `lead1` self-approval block, `APPROVED` lock & `409` duplicate/double-approve, `sample_1_digital.pdf`, `sample_2_mismatch.pdf`, `sample_3_resent.pdf`, `sample_4_garbled.pdf` (both OCR enabled and OCR disabled fallback), empty line-item check (`Line items not checked`), and fail-fast production config validation.
