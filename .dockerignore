@@ -1,0 +1,28 @@
+# Git & secrets
+.git/
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Python local artifacts
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+
+# Node & built assets (built inside Dockerfile stage 1)
+frontend/node_modules/
+node_modules/
+frontend/dist/
+backend/static/
+
+# Local databases & test files
+*.db
+*.sqlite3
+.test_storage/
+**/.test_storage/
+backend/tests/

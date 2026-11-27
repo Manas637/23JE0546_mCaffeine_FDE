@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: pep-brands-po-portal
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: "production"
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRE_HOURS
+        value: "24"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: "po-pdfs"
+      - key: MAX_PDF_SIZE_BYTES
+        value: "5242880"
+      - key: ENABLE_OCR
+        value: "true"
+      - key: CORS_ORIGINS
+        sync: false
