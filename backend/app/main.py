@@ -3,7 +3,8 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
 from app.db import check_db_health
@@ -62,6 +63,23 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router)
     app.include_router(pos_router)
+
+    # Serve built React SPA in production if present
+    static_dir = Path(__file__).resolve().parent.parent / "static"
+    if static_dir.exists() and (static_dir / "index.html").exists():
+        assets_dir = static_dir / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Endpoint not found.")
+            resolved_root = static_dir.resolve()
+            candidate = (resolved_root / full_path).resolve()
+            if full_path and candidate.is_relative_to(resolved_root) and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(resolved_root / "index.html"))
 
     return app
 
