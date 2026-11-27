@@ -144,8 +144,270 @@ def _extract_words_from_text_layer(doc: fitz.Document) -> tuple[list[WordBox], f
     return words, page_width
 
 
+def _extract_header_fields(
+    lines: list[list[WordBox]],
+    page_width: float,
+) -> tuple[str | None, date | None, str | None, int | None]:
+    po_number: str | None = None
+    po_date: date | None = None
+    vendor_name: str | None = None
+    document_total_paise: int | None = None
+
+    line_texts = [_line_text(ln) for ln in lines]
+
+    # 1) PO Number
+    po_num_inline = re.compile(
+        r"(?:Purchase\s*Order\s*No\.?|PO\s*Number|P\.?O\.?\s*#|Order\s*No\.?)\s*[:\-]?\s*([A-Z]{1,6}[-/]\d{2,4}[-/]\d{1,6}|[A-Z0-9][A-Z0-9\-/]{3,})",
+        re.IGNORECASE,
+    )
+    for idx, txt in enumerate(line_texts):
+        m = po_num_inline.search(txt)
+        if m:
+            candidate = m.group(1).strip().rstrip(".,;:")
+            if candidate.lower() not in {"order", "date", "currency", "number"}:
+                po_number = candidate
+                break
+        # Check boxed header layout where label is above value
+        if re.search(r"Purchase\s*Order\s*No\.?|PO\s*Number|Order\s*No\.?", txt, re.IGNORECASE):
+            if idx + 1 < len(lines):
+                next_txt = line_texts[idx + 1]
+                m2 = re.search(r"\b([A-Z]{1,6}[-/]\d{2,4}[-/]\d{1,6})\b", next_txt)
+                if m2:
+                    po_number = m2.group(1).strip()
+                    break
+
+    # 2) PO Date
+    date_pattern = r"(\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})"
+    date_inline = re.compile(
+        r"(?:PO\s*Date|Order\s*Date|Date)\s*[:\-]?\s*" + date_pattern,
+        re.IGNORECASE,
+    )
+    for idx, txt in enumerate(line_texts):
+        m = date_inline.search(txt)
+        if m:
+            try:
+                po_date = parse_po_date(m.group(1))
+                break
+            except ValueError:
+                pass
+        if re.search(r"\b(?:PO\s*Date|Order\s*Date)\b", txt, re.IGNORECASE):
+            if idx + 1 < len(lines):
+                m2 = re.search(date_pattern, line_texts[idx + 1])
+                if m2:
+                    try:
+                        po_date = parse_po_date(m2.group(1))
+                        break
+                    except ValueError:
+                        pass
+
+    # Fallback date search in header area (first 12 lines)
+    if po_date is None:
+        for txt in line_texts[:12]:
+            m = re.search(date_pattern, txt)
+            if m:
+                try:
+                    po_date = parse_po_date(m.group(1))
+                    break
+                except ValueError:
+                    pass
+
+    # 3) Vendor / Supplier
+    for idx, ln in enumerate(lines):
+        # Use only left-column words when header has two side-by-side blocks (e.g. Vendor vs Delivery, Supplier vs Deliver To)
+        left_words = [w for w in ln if w.x0 < page_width * 0.50]
+        left_txt = " ".join(w.text for w in left_words).strip()
+
+        m_vendor = re.match(
+            r"^(?:Vendor|Supplier)\s*[:\-]\s*(.+)$",
+            left_txt,
+            re.IGNORECASE,
+        )
+        if m_vendor:
+            vendor_name = m_vendor.group(1).strip()
+            break
+
+        if re.match(r"^(?:SUPPLIER|VENDOR)\b", left_txt, re.IGNORECASE):
+            if idx + 1 < len(lines):
+                next_left = [w for w in lines[idx + 1] if w.x0 < page_width * 0.48]
+                cand = " ".join(w.text for w in next_left).strip()
+                if cand:
+                    vendor_name = cand
+                    break
+
+    # 4) Document Total
+    total_regex = re.compile(
+        r"(?:PO\s*TOTAL|Grand\s*Total|Total\s*Amount|Net\s*Total)\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s*([\d,]+\.\d{1,2}|[\d,]+)",
+        re.IGNORECASE,
+    )
+    for txt in reversed(line_texts):
+        m = total_regex.search(txt)
+        if m:
+            try:
+                document_total_paise = parse_money_to_paise(m.group(1))
+                break
+            except ValueError:
+                pass
+
+    return po_number, po_date, vendor_name, document_total_paise
+
+
+def _find_table_columns(
+    lines: list[list[WordBox]],
+) -> tuple[int | None, dict[str, tuple[float, float]]]:
+    """Locate the table header row and compute horizontal column bounds."""
+    for idx, ln in enumerate(lines):
+        joined = _line_text(ln).lower()
+        has_desc = "description" in joined or "particulars" in joined
+        has_qty = "qty" in joined or "quantity" in joined
+        has_amount = "amount" in joined or "total" in joined
+        if has_desc and has_qty and has_amount:
+            # Determine anchor x0 for each column from header words
+            anchors: list[tuple[str, float]] = []
+            i = 0
+            while i < len(ln):
+                w = ln[i]
+                low = w.text.lower().strip(".:()")
+                nxt = ln[i + 1].text.lower().strip(".:()") if i + 1 < len(ln) else ""
+                if low in {"sr", "sr.", "s.no", "sno"}:
+                    anchors.append(("sr", w.x0))
+                elif low == "sku":
+                    anchors.append(("sku", w.x0))
+                elif low == "item" and nxt == "code":
+                    anchors.append(("sku", w.x0))
+                    i += 1
+                elif low == "item" and nxt == "description":
+                    anchors.append(("description", w.x0))
+                    i += 1
+                elif low in {"description", "particulars"}:
+                    anchors.append(("description", w.x0))
+                elif low in {"qty", "quantity"}:
+                    anchors.append(("qty", w.x0))
+                elif low == "unit" and nxt == "price":
+                    anchors.append(("unit_price", w.x0))
+                    i += 1
+                elif low in {"rate", "price"}:
+                    anchors.append(("unit_price", w.x0))
+                elif low == "amount":
+                    anchors.append(("amount", w.x0))
+                i += 1
+
+            # Deduplicate keeping first occurrence and sort by x0
+            seen: set[str] = set()
+            unique_anchors: list[tuple[str, float]] = []
+            for name, x in sorted(anchors, key=lambda a: a[1]):
+                if name not in seen:
+                    seen.add(name)
+                    unique_anchors.append((name, x))
+
+            if {"sku", "description", "qty", "unit_price", "amount"}.issubset(seen):
+                bounds: dict[str, tuple[float, float]] = {}
+                for pos, (name, x_start) in enumerate(unique_anchors):
+                    if pos == 0:
+                        left = 0.0
+                    else:
+                        prev_x = unique_anchors[pos - 1][1]
+                        # Slightly favor right-aligned numeric columns on the left side
+                        if name in {"qty", "unit_price", "amount"}:
+                            left = prev_x + (x_start - prev_x) * 0.65
+                        else:
+                            left = (prev_x + x_start) / 2.0
+
+                    if pos == len(unique_anchors) - 1:
+                        right = 1e9
+                    else:
+                        next_name, next_x = unique_anchors[pos + 1]
+                        if next_name in {"qty", "unit_price", "amount"}:
+                            right = x_start + (next_x - x_start) * 0.65
+                        else:
+                            right = (x_start + next_x) / 2.0
+
+                    bounds[name] = (left, right)
+                return idx, bounds
+    return None, {}
+
+
+def _parse_numeric_token(text: str) -> Decimal | None:
+    cleaned = re.sub(r"(?i)(?:₹|rs\.?|inr)", "", text)
+    cleaned = cleaned.replace(",", "").strip()
+    if not cleaned or not re.fullmatch(r"\d+(?:\.\d{1,4})?", cleaned):
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def _extract_line_items(
+    lines: list[list[WordBox]],
+    header_idx: int,
+    bounds: dict[str, tuple[float, float]],
+) -> list[ParsedLineItem]:
+    items: list[ParsedLineItem] = []
+    stop_pattern = re.compile(
+        r"^(?:PO\s*TOTAL|Grand\s*Total|Amount\s+in\s+words|Terms\s*:|Notes\s*:|Authorised\s+Signatory|For\s+PEP)",
+        re.IGNORECASE,
+    )
+
+    for ln in lines[header_idx + 1:]:
+        full_txt = _line_text(ln)
+        if not full_txt:
+            continue
+        if stop_pattern.search(full_txt):
+            break
+
+        cols: dict[str, list[str]] = {k: [] for k in bounds}
+        for w in ln:
+            assigned = False
+            # Assign by word center (or x0 for left-aligned text columns)
+            for col_name, (left, right) in bounds.items():
+                pos = w.x0 if col_name in {"sr", "sku", "description"} else w.xc
+                if left <= pos < right:
+                    cols[col_name].append(w.text)
+                    assigned = True
+                    break
+            if not assigned:
+                # Fallback nearest column
+                nearest = min(
+                    bounds.items(),
+                    key=lambda kv: min(abs(w.xc - kv[1][0]), abs(w.xc - kv[1][1])),
+                )[0]
+                cols[nearest].append(w.text)
+
+        sku_str = " ".join(cols.get("sku", [])).strip()
+        desc_str = " ".join(cols.get("description", [])).strip()
+        qty_str = " ".join(cols.get("qty", [])).strip()
+        rate_str = " ".join(cols.get("unit_price", [])).strip()
+        amt_str = " ".join(cols.get("amount", [])).strip()
+
+        qty_val = _parse_numeric_token(qty_str)
+        try:
+            rate_paise = parse_money_to_paise(rate_str) if rate_str else None
+        except ValueError:
+            rate_paise = None
+        try:
+            amt_paise = parse_money_to_paise(amt_str) if amt_str else None
+        except ValueError:
+            amt_paise = None
+
+        if qty_val is not None and rate_paise is not None and amt_paise is not None:
+            items.append(
+                ParsedLineItem(
+                    sku=sku_str,
+                    description=desc_str,
+                    quantity=qty_val,
+                    unit_price_paise=rate_paise,
+                    line_total_paise=amt_paise,
+                )
+            )
+        elif desc_str and not sku_str and qty_val is None and rate_paise is None and items:
+            # Continuation line for wrapped description (e.g. "and Walnut Shell 250g")
+            items[-1].description = f"{items[-1].description} {desc_str}".strip()
+
+    return items
+
+
 def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
-    """Extract readable text-layer words from a PDF, rejecting scans or garbled text."""
+    """Extract PO header, totals, and line items from a digital PDF text layer."""
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
@@ -165,10 +427,27 @@ def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
 
     raw_text = "\n".join(page.get_text("text") for page in doc)
     text_ok, _ = is_text_readable(raw_text)
+
     if text_ok:
         words, page_width = _extract_words_from_text_layer(doc)
-        _group_words_into_lines(words, y_tolerance=5.0)
-        return ParsedPOResult(extraction_method="text_layer", readable=True)
+        lines = _group_words_into_lines(words, y_tolerance=5.0)
+        po_number, po_date, vendor_name, doc_total = _extract_header_fields(lines, page_width)
+        header_idx, bounds = _find_table_columns(lines)
+        line_items = (
+            _extract_line_items(lines, header_idx, bounds)
+            if header_idx is not None
+            else []
+        )
+        return ParsedPOResult(
+            po_number=po_number,
+            po_date=po_date,
+            vendor_name=vendor_name,
+            document_total_paise=doc_total,
+            line_items=line_items,
+            extraction_method="text_layer",
+            readable=True,
+            notes=None if line_items else "Header extracted; line-item table could not be parsed automatically.",
+        )
 
     return ParsedPOResult(
         extraction_method="manual",
