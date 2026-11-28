@@ -25,6 +25,22 @@ interface PODetailViewProps {
   onBack: () => void;
 }
 
+function shouldShowValidation(detail: PODetail): boolean {
+  if (detail.extraction_method !== 'manual') return true;
+  if (detail.status !== 'DRAFT') return true;
+  if (detail.action_history.some((h) => h.action === 'EDITED')) return true;
+  if (
+    detail.po_number ||
+    detail.po_date ||
+    detail.vendor_name ||
+    detail.document_total ||
+    detail.line_items.length > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function PODetailView({ poId, initialDetail, user, onBack }: PODetailViewProps) {
   const [po, setPo] = useState<PODetail | null>(initialDetail ?? null);
   const [loading, setLoading] = useState(!initialDetail);
@@ -32,6 +48,9 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [showPdfPreview, setShowPdfPreview] = useState(false);
+  const [validationTriggered, setValidationTriggered] = useState<boolean>(() =>
+    initialDetail ? shouldShowValidation(initialDetail) : false,
+  );
 
   // Editable form state
   const [poNumber, setPoNumber] = useState('');
@@ -44,8 +63,9 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
 
-  function syncForm(detail: PODetail) {
+  function syncForm(detail: PODetail, forceShowValidation = false) {
     setPo(detail);
+    setValidationTriggered(forceShowValidation || shouldShowValidation(detail));
     setPoNumber(detail.po_number ?? '');
     setPoDate(detail.po_date ?? '');
     setVendorName(detail.vendor_name ?? '');
@@ -65,6 +85,7 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
   async function refresh() {
     setLoading(true);
     setError(null);
+    setValidationTriggered(false);
     try {
       const detail = await api.getPO(poId);
       syncForm(detail);
@@ -76,7 +97,7 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
   }
 
   useEffect(() => {
-    if (initialDetail) {
+    if (initialDetail && initialDetail.id === poId) {
       syncForm(initialDetail);
       setLoading(false);
     } else {
@@ -111,7 +132,16 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
       ? [...po.action_history].reverse().find((h) => h.action === 'REJECTED')
       : undefined;
 
-  const issueFields = new Set(po.validation.issues.map((i) => i.field));
+  const visibleIssues = validationTriggered
+    ? po.validation.issues.filter((issue) => {
+        if (issue.code === 'REQUIRED_PO_NUMBER' && poNumber.trim()) return false;
+        if (issue.code === 'REQUIRED_PO_DATE' && poDate.trim()) return false;
+        if (issue.code === 'REQUIRED_VENDOR' && vendorName.trim()) return false;
+        if (issue.code === 'REQUIRED_TOTAL' && documentTotal.trim()) return false;
+        return true;
+      })
+    : [];
+  const issueFields = new Set(visibleIssues.map((i) => i.field));
 
   function updateLine(idx: number, patch: Partial<LineItem>) {
     setLineItems((prev) =>
@@ -143,6 +173,7 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
 
   async function saveChanges(): Promise<PODetail | null> {
     if (!po) return null;
+    setValidationTriggered(true);
     setError(null);
     setNotice(null);
     setBusy(true);
@@ -160,7 +191,7 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
           line_total: String(li.line_total),
         })),
       });
-      syncForm(updated);
+      syncForm(updated, true);
       setNotice('Draft saved and server checks refreshed.');
       return updated;
     } catch (err) {
@@ -173,6 +204,7 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
 
   async function handleSubmitPO() {
     if (!po) return;
+    setValidationTriggered(true);
     setError(null);
     setNotice(null);
     const saved = await saveChanges();
@@ -180,7 +212,7 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
     setBusy(true);
     try {
       const submitted = await api.submitPO(saved.id);
-      syncForm(submitted);
+      syncForm(submitted, true);
       setNotice('PO submitted for Finance approval.');
     } catch (err) {
       if (err instanceof ApiError) {
@@ -479,9 +511,15 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
               </div>
 
               {lineItems.length === 0 ? (
-                <div className="p-6 text-center text-sm text-amber-800 bg-amber-50/60">
-                  Line items not checked — add at least one line item before submitting.
-                </div>
+                validationTriggered ? (
+                  <div className="p-6 text-center text-sm text-amber-800 bg-amber-50/60">
+                    Line items not checked — add at least one line item before submitting.
+                  </div>
+                ) : (
+                  <div className="p-6 text-center text-sm text-slate-500 bg-slate-50/60">
+                    No line items added yet. Click &ldquo;Add Row&rdquo; to enter line items.
+                  </div>
+                )
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -671,36 +709,58 @@ export function PODetailView({ poId, initialDetail, user, onBack }: PODetailView
               <h2 className="text-sm font-bold uppercase tracking-wider text-slate-700 mb-3">
                 Server Validation Checks
               </h2>
-              <div className="space-y-2 text-xs">
-                <CheckRow label="Required fields present" ok={po.validation.required_fields_ok} />
-                <CheckRow label="Positive numbers" ok={po.validation.numbers_valid} />
-                <CheckRow label="Line maths (qty × price = line)" ok={po.validation.line_maths_ok} />
-                <CheckRow
-                  label={
-                    po.validation.line_items_checked
-                      ? 'PO total matches line sum (±₹1)'
-                      : 'Line items not checked'
-                  }
-                  ok={po.validation.line_items_checked && po.validation.po_maths_ok}
-                />
-                <CheckRow label="Unique PO number" ok={po.validation.no_duplicate_po_number} />
-              </div>
+              {!validationTriggered ? (
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Fill in the PO details and click <span className="font-semibold text-slate-700">Save &amp; Recheck</span> or{' '}
+                  <span className="font-semibold text-slate-700">Submit for Approval</span> to run server validation checks.
+                </p>
+              ) : (
+                <>
+                  <div className="space-y-2 text-xs">
+                    <CheckRow
+                      label="Required fields present"
+                      ok={
+                        po.validation.required_fields_ok ||
+                        !visibleIssues.some(
+                          (i) =>
+                            i.code === 'REQUIRED_PO_NUMBER' ||
+                            i.code === 'REQUIRED_PO_DATE' ||
+                            i.code === 'REQUIRED_VENDOR' ||
+                            i.code === 'REQUIRED_TOTAL' ||
+                            i.code === 'INVALID_TOTAL',
+                        )
+                      }
+                    />
+                    <CheckRow label="Positive numbers" ok={po.validation.numbers_valid} />
+                    <CheckRow label="Line maths (qty × price = line)" ok={po.validation.line_maths_ok} />
+                    <CheckRow
+                      label={
+                        po.validation.line_items_checked
+                          ? 'PO total matches line sum (±₹1)'
+                          : 'Line items not checked'
+                      }
+                      ok={po.validation.line_items_checked && po.validation.po_maths_ok}
+                    />
+                    <CheckRow label="Unique PO number" ok={po.validation.no_duplicate_po_number} />
+                  </div>
 
-              {po.validation.issues.length > 0 && (
-                <div className="mt-4 pt-3 border-t border-slate-200 space-y-2">
-                  {po.validation.issues.map((issue, idx) => (
-                    <div
-                      key={idx}
-                      className={`rounded-lg border px-3 py-2 text-xs ${
-                        issue.severity === 'warning'
-                          ? 'bg-amber-50 border-amber-200 text-amber-900'
-                          : 'bg-rose-50 border-rose-200 text-rose-800'
-                      }`}
-                    >
-                      {issue.message}
+                  {visibleIssues.length > 0 && (
+                    <div className="mt-4 pt-3 border-t border-slate-200 space-y-2">
+                      {visibleIssues.map((issue, idx) => (
+                        <div
+                          key={idx}
+                          className={`rounded-lg border px-3 py-2 text-xs ${
+                            issue.severity === 'warning'
+                              ? 'bg-amber-50 border-amber-200 text-amber-900'
+                              : 'bg-rose-50 border-rose-200 text-rose-800'
+                          }`}
+                        >
+                          {issue.message}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
+                  )}
+                </>
               )}
             </section>
 
