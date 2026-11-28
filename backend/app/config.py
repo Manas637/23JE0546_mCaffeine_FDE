@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # App settings
     max_pdf_size_bytes: int = 5 * 1024 * 1024  # 5 MB
     enable_ocr: bool = True
+    ocr_dpi: int = 150
+    ocr_max_pages: int = 5
+    ocr_max_concurrent: int = Field(default=1, ge=1)
     tesseract_cmd: str = ""
     cors_origins: str = "http://localhost:5173,http://localhost:8000"
     testing: bool = False

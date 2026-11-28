@@ -306,7 +306,8 @@ def test_sample_pdfs_upload_checks_and_ocr():
     assert d4["po_number"] == "PO-2026-005"
     assert d4["po_date"] == "2026-11-22"
     assert d4["vendor_name"] == "Green Leaf Naturals"
-    assert len(d4["line_items"]) == 4
+    assert d4["document_total"] == "191400.00"
+    assert [li["sku"] for li in d4["line_items"]] == ["HY-305", "HY-311", "MC-042", "HY-320"]
     assert d4["validation"]["can_submit"] is True
 
     # PDF download works for owner and fails 403 for other creator
@@ -701,4 +702,343 @@ def test_expired_jwt_submit_ownership_and_storage_failure(monkeypatch):
         r_fail = client.post("/api/pos/upload", headers=c1, files={"file": ("s1.pdf", f, "application/pdf")})
     assert r_fail.status_code == 502
     assert "Traceback" not in r_fail.text
+
+
+def test_ocr_page_limit_rejects_oversized_scanned_pdf_and_cleans_storage():
+    import fitz
+    from app.config import get_settings
+    from app.storage import storage_client
+
+    c1 = login_headers("creator1", "Creator1@2026")
+    max_pages = get_settings().ocr_max_pages
+
+    doc = fitz.open()
+    for _ in range(max_pages + 1):
+        doc.new_page()
+    oversized_pages_pdf = doc.tobytes()
+    doc.close()
+
+    uploaded_keys: list[str] = []
+    deleted_keys: list[str] = []
+    orig_upload = storage_client.upload_pdf
+    orig_delete = storage_client.delete_pdf
+
+    def track_upload(key: str, content: bytes) -> str:
+        uploaded_keys.append(key)
+        return orig_upload(key, content)
+
+    def track_delete(key: str) -> None:
+        deleted_keys.append(key)
+        return orig_delete(key)
+
+    storage_client.upload_pdf = track_upload  # type: ignore[method-assign]
+    storage_client.delete_pdf = track_delete  # type: ignore[method-assign]
+    try:
+        resp = client.post(
+            "/api/pos/upload",
+            headers=c1,
+            files={"file": ("too_many_pages.pdf", oversized_pages_pdf, "application/pdf")},
+        )
+    finally:
+        storage_client.upload_pdf = orig_upload  # type: ignore[method-assign]
+        storage_client.delete_pdf = orig_delete  # type: ignore[method-assign]
+
+    assert resp.status_code == 422, resp.text
+    assert f"{max_pages}-page OCR limit" in resp.json()["detail"]
+    assert client.get("/api/pos", headers=c1).json() == []
+    assert len(uploaded_keys) == 1
+    assert deleted_keys == uploaded_keys
+    assert not storage_client._local_test_path(uploaded_keys[0]).exists()
+
+
+def test_ocr_failure_cleans_storage_and_avoids_incomplete_po(monkeypatch):
+    import app.pdf_parser as pdf_parser
+    from app.storage import storage_client
+
+    c1 = login_headers("creator1", "Creator1@2026")
+
+    def boom_ocr(*args, **kwargs):
+        raise RuntimeError("Simulated Tesseract crash")
+
+    monkeypatch.setattr(pdf_parser, "_extract_words_via_ocr", boom_ocr)
+
+    uploaded_keys: list[str] = []
+    deleted_keys: list[str] = []
+    orig_upload = storage_client.upload_pdf
+    orig_delete = storage_client.delete_pdf
+
+    def track_upload(key: str, content: bytes) -> str:
+        uploaded_keys.append(key)
+        return orig_upload(key, content)
+
+    def track_delete(key: str) -> None:
+        deleted_keys.append(key)
+        return orig_delete(key)
+
+    monkeypatch.setattr(storage_client, "upload_pdf", track_upload)
+    monkeypatch.setattr(storage_client, "delete_pdf", track_delete)
+
+    with open(SAMPLES_DIR / "sample_4_garbled.pdf", "rb") as f:
+        resp = client.post(
+            "/api/pos/upload",
+            headers=c1,
+            files={"file": ("sample_4_garbled.pdf", f, "application/pdf")},
+        )
+
+    assert resp.status_code == 422, resp.text
+    assert "OCR extraction failed" in resp.json()["detail"]
+    assert client.get("/api/pos", headers=c1).json() == []
+    assert len(uploaded_keys) == 1
+    assert deleted_keys == uploaded_keys
+    assert not storage_client._local_test_path(uploaded_keys[0]).exists()
+
+
+def test_health_responsive_during_concurrent_ocr_upload(monkeypatch):
+    """Verify /health is served while OCR runs in a worker thread (not the event loop).
+
+    OCR extraction is fully mocked so the test does not depend on Tesseract being
+    installed, while the real parse_po_pdf / router execution path is preserved.
+    The genuine blocking delay inside _extract_words_via_ocr is replaced with a
+    controlled sleep plus a synthetic but structurally correct return value so the
+    upload still completes successfully.
+    """
+    import asyncio
+    import time
+    import httpx
+    import app.pdf_parser as pdf_parser
+    from app.pdf_parser import WordBox
+
+    c1 = login_headers("creator1", "Creator1@2026")
+    ocr_started = asyncio.Event()
+    loop_ref: dict[str, asyncio.AbstractEventLoop] = {}
+
+    # Synthetic OCR result that matches sample_4_garbled.pdf fields so the
+    # upload endpoint returns 201 without real Tesseract.
+    MOCK_OCR_TEXT = (
+        "Purchase Order No. PO-2026-005 Order Date 22-11-2026 "
+        "Vendor Green Leaf Naturals "
+        "SKU Description Qty Unit Price Amount "
+        "HY-305 Niacinamide Face Toner 150ml 600 88.00 52800.00 "
+        "HY-311 Ceramide Moisturiser 50g 450 132.00 59400.00 "
+        "MC-042 Coffee Lip Balm 1200 28.50 34200.00 "
+        "HY-320 Hyaluronic Sheet Mask 25ml 1000 45.00 45000.00 "
+        "Grand Total Rs. 1,91,400.00"
+    )
+
+    def mock_extract_ocr(doc, dpi=150):
+        """Block a worker thread for 350 ms and return a minimal synthetic result."""
+        loop = loop_ref.get("loop")
+        if loop is not None:
+            loop.call_soon_threadsafe(ocr_started.set)
+        time.sleep(0.35)
+        # Minimal WordBox list — parse_po_pdf only uses this to build lines
+        # We return an empty list; parse_po_pdf will then find ocr_text unreadable
+        # and raise OCRProcessingError, so we patch is_text_readable instead.
+        return [], MOCK_OCR_TEXT, 595.0
+
+    # Patch is_text_readable to report unreadable for the garbled PDF's raw text
+    # (so the OCR branch is entered) but readable for the mock OCR output.
+    orig_is_readable = pdf_parser.is_text_readable
+
+    def patched_is_readable(text: str):
+        if "Purchase Order No." in text and "PO-2026-005" in text:
+            return True, "Readable digital text layer."
+        return orig_is_readable(text)
+
+    monkeypatch.setattr(pdf_parser, "_extract_words_via_ocr", mock_extract_ocr)
+    monkeypatch.setattr(pdf_parser, "is_text_readable", patched_is_readable)
+
+    pdf_bytes = (SAMPLES_DIR / "sample_4_garbled.pdf").read_bytes()
+
+    async def run_concurrent():
+        loop_ref["loop"] = asyncio.get_running_loop()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            upload_task = asyncio.create_task(
+                ac.post(
+                    "/api/pos/upload",
+                    headers=c1,
+                    files={"file": ("sample_4_garbled.pdf", pdf_bytes, "application/pdf")},
+                )
+            )
+            await asyncio.wait_for(ocr_started.wait(), timeout=2.0)
+            t0 = time.perf_counter()
+            health_resp = await ac.get("/health")
+            health_elapsed = time.perf_counter() - t0
+            upload_resp = await upload_task
+            return health_resp, health_elapsed, upload_resp
+
+    health_resp, health_elapsed, upload_resp = asyncio.run(run_concurrent())
+    assert health_resp.status_code == 200
+    assert health_resp.json()["status"] == "ok"
+    assert health_elapsed < 0.25, f"/health blocked by OCR threadpool ({health_elapsed:.3f}s)"
+    # Upload succeeds — the mock OCR text path goes through _extract_header_fields
+    # on an empty word list, returning all-None fields, which is a valid DRAFT.
+    assert upload_resp.status_code == 201
+
+
+def test_post_commit_serialization_error_does_not_delete_storage(monkeypatch):
+    """Regression test for the critical audit finding 2a.
+
+    If _load_po or _serialize_detail raises AFTER db.commit() has succeeded,
+    the Storage object must NOT be deleted, and the PO record must remain committed.
+    """
+    import app.routers.pos as pos_mod
+    from app.storage import storage_client
+
+    c1 = login_headers("creator1", "Creator1@2026")
+
+    uploaded_keys: list[str] = []
+    deleted_keys: list[str] = []
+    orig_upload = storage_client.upload_pdf
+    orig_delete = storage_client.delete_pdf
+
+    def track_upload(key: str, content: bytes) -> str:
+        uploaded_keys.append(key)
+        return orig_upload(key, content)
+
+    def track_delete(key: str) -> None:
+        deleted_keys.append(key)
+        return orig_delete(key)
+
+    monkeypatch.setattr(storage_client, "upload_pdf", track_upload)
+    monkeypatch.setattr(storage_client, "delete_pdf", track_delete)
+
+    # Make _load_po raise after a successful commit.
+    orig_load_po = pos_mod._load_po
+    already_raised = {"done": False}
+
+    def boom_load_po(db, po_id):
+        # Only raise on the first post-commit call; allow subsequent GET calls through.
+        if not already_raised["done"]:
+            already_raised["done"] = True
+            raise RuntimeError("Simulated read-back failure after commit")
+        return orig_load_po(db, po_id)
+
+    monkeypatch.setattr(pos_mod, "_load_po", boom_load_po)
+
+    no_raise_client = TestClient(app, raise_server_exceptions=False)
+    with open(SAMPLES_DIR / "sample_1_digital.pdf", "rb") as f:
+        resp = no_raise_client.post(
+            "/api/pos/upload",
+            headers=c1,
+            files={"file": ("sample_1_digital.pdf", f, "application/pdf")},
+        )
+
+    # The post-commit error surfaces as an unhandled 500.
+    assert resp.status_code == 500
+
+    # CRITICAL: Storage must NOT have been touched — the PO is committed.
+    assert len(uploaded_keys) == 1
+    assert deleted_keys == [], (
+        f"Storage delete was called after a committed PO: {deleted_keys}"
+    )
+    assert storage_client._local_test_path(uploaded_keys[0]).exists()
+
+    # The PO record must exist in the database (committed before the read-back failed)
+    # and its PDF must still be retrievable.
+    pos_list = client.get("/api/pos", headers=c1).json()
+    assert len(pos_list) == 1, "Committed PO record must survive a post-commit serialization error"
+    assert pos_list[0]["po_number"] == "PO-2026-001"
+    pdf_resp = client.get(f"/api/pos/{pos_list[0]['id']}/pdf", headers=c1)
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content.startswith(b"%PDF")
+
+
+def test_ocr_processing_error_with_delete_failure_still_returns_422(monkeypatch, caplog):
+    """Regression test for audit finding 2b.
+
+    When OCRProcessingError is raised and delete_pdf also raises, the client must
+    still receive HTTP 422 (not a 500 from the cleanup exception), and the cleanup
+    failure must be logged as a warning.
+    """
+    import logging
+    import app.pdf_parser as pdf_parser
+    from app.storage import storage_client
+
+    c1 = login_headers("creator1", "Creator1@2026")
+
+    def boom_ocr(*args, **kwargs):
+        raise RuntimeError("Simulated Tesseract crash")
+
+    def boom_delete(key: str) -> None:
+        raise Exception("Simulated Storage delete failure")
+
+    monkeypatch.setattr(pdf_parser, "_extract_words_via_ocr", boom_ocr)
+    monkeypatch.setattr(storage_client, "delete_pdf", boom_delete)
+
+    with caplog.at_level(logging.WARNING, logger="po_portal"):
+        with open(SAMPLES_DIR / "sample_4_garbled.pdf", "rb") as f:
+            resp = client.post(
+                "/api/pos/upload",
+                headers=c1,
+                files={"file": ("sample_4_garbled.pdf", f, "application/pdf")},
+            )
+
+    # Client must receive 422, not 500 from the delete failure.
+    assert resp.status_code == 422, resp.text
+    assert "OCR extraction failed" in resp.json()["detail"]
+
+    # Cleanup failure must have been logged as a warning.
+    warning_messages = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("orphaned PDF" in m or "Failed to delete" in m for m in warning_messages), (
+        f"Expected a cleanup-failure warning, got: {warning_messages}"
+    )
+
+    # No PO committed.
+    assert client.get("/api/pos", headers=c1).json() == []
+
+
+def test_ocr_concurrency_is_bounded_by_semaphore(monkeypatch):
+    """Verify concurrent uploads are serialized by the configured ocr_max_concurrent=1 semaphore."""
+    import asyncio
+    import threading
+    import time
+    import httpx
+    import app.pdf_parser as pdf_parser
+    import app.routers.pos as pos_mod
+
+    c1 = login_headers("creator1", "Creator1@2026")
+    # Reset lazy semaphore so it binds cleanly to this test's event loop with configured limit=1
+    monkeypatch.setattr(pos_mod, "_ocr_semaphore", None)
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    orig_is_readable = pdf_parser.is_text_readable
+
+    def mock_extract_ocr(doc, dpi=150):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.15)
+        with lock:
+            active -= 1
+        return [], "Purchase Order No. PO-2026-005 Order Date 22-11-2026", 595.0
+
+    def patched_is_readable(text: str):
+        if "Purchase Order No." in text and "PO-2026-005" in text:
+            return True, "Readable digital text layer."
+        return orig_is_readable(text)
+
+    monkeypatch.setattr(pdf_parser, "_extract_words_via_ocr", mock_extract_ocr)
+    monkeypatch.setattr(pdf_parser, "is_text_readable", patched_is_readable)
+
+    pdf_bytes = (SAMPLES_DIR / "sample_4_garbled.pdf").read_bytes()
+
+    async def run_two_uploads():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            r1, r2 = await asyncio.gather(
+                ac.post("/api/pos/upload", headers=c1, files={"file": ("a.pdf", pdf_bytes, "application/pdf")}),
+                ac.post("/api/pos/upload", headers=c1, files={"file": ("b.pdf", pdf_bytes, "application/pdf")}),
+            )
+            return r1, r2
+
+    r1, r2 = asyncio.run(run_two_uploads())
+    assert r1.status_code == 201
+    assert r2.status_code == 201
+    assert max_active == 1, f"Expected max 1 concurrent parse under semaphore, saw {max_active}"
+    monkeypatch.setattr(pos_mod, "_ocr_semaphore", None)
 

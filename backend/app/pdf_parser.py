@@ -14,6 +14,14 @@ from app.config import get_settings
 from app.logging_config import logger
 from app.schemas import parse_money_to_paise, parse_po_date
 
+# Cap Tesseract/OpenMP thread usage once at module load so it is effective for every
+# subprocess that Tesseract spawns, regardless of which request triggers OCR first.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+
+class OCRProcessingError(Exception):
+    """Raised when OCR cannot process an unreadable PDF safely."""
+
 
 @dataclass
 class WordBox:
@@ -160,7 +168,7 @@ def _configure_tesseract() -> str | None:
     return None
 
 
-def _extract_words_via_ocr(doc: fitz.Document) -> tuple[list[WordBox], str, float]:
+def _extract_words_via_ocr(doc: fitz.Document, dpi: int = 150) -> tuple[list[WordBox], str, float]:
     tess_cmd = _configure_tesseract()
     if not tess_cmd:
         raise RuntimeError("Tesseract OCR binary is not installed on this server.")
@@ -170,32 +178,39 @@ def _extract_words_via_ocr(doc: fitz.Document) -> tuple[list[WordBox], str, floa
     page_width = 595.0
 
     for page_idx, page in enumerate(doc):
-        pix = page.get_pixmap(dpi=250)
-        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        if page_idx == 0:
-            page_width = float(pix.width)
+        pix = None
+        img = None
+        try:
+            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+            img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+            if page_idx == 0:
+                page_width = float(pix.width)
 
-        data = pytesseract.image_to_data(img, output_type=Output.DICT)
-        n = len(data["text"])
-        page_tokens: list[str] = []
-        for i in range(n):
-            txt = str(data["text"][i]).strip()
-            if not txt:
-                continue
-            conf_raw = data["conf"][i]
-            try:
-                conf = float(conf_raw)
-            except (ValueError, TypeError):
-                conf = 0.0
-            if conf < 15:
-                continue
-            x0 = float(data["left"][i])
-            y0 = float(data["top"][i])
-            w = float(data["width"][i])
-            h = float(data["height"][i])
-            words.append(WordBox(x0=x0, y0=y0, x1=x0 + w, y1=y0 + h, text=txt, page=page_idx))
-            page_tokens.append(txt)
-        text_parts.append(" ".join(page_tokens))
+            data = pytesseract.image_to_data(img, output_type=Output.DICT)
+            n = len(data["text"])
+            page_tokens: list[str] = []
+            for i in range(n):
+                txt = str(data["text"][i]).strip()
+                if not txt:
+                    continue
+                conf_raw = data["conf"][i]
+                try:
+                    conf = float(conf_raw)
+                except (ValueError, TypeError):
+                    conf = 0.0
+                if conf < 15:
+                    continue
+                x0 = float(data["left"][i])
+                y0 = float(data["top"][i])
+                w = float(data["width"][i])
+                h = float(data["height"][i])
+                words.append(WordBox(x0=x0, y0=y0, x1=x0 + w, y1=y0 + h, text=txt, page=page_idx))
+                page_tokens.append(txt)
+            text_parts.append(" ".join(page_tokens))
+        finally:
+            if img is not None:
+                img.close()
+            del img, pix
 
     return words, "\n".join(text_parts), page_width
 
@@ -475,45 +490,59 @@ def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
             notes="Uploaded file could not be opened as a valid PDF. Please enter details manually.",
         )
 
-    if len(doc) == 0:
-        return ParsedPOResult(
-            extraction_method="manual",
-            readable=False,
-            notes="PDF has zero pages. Please enter details manually.",
-        )
+    try:
+        if len(doc) == 0:
+            return ParsedPOResult(
+                extraction_method="manual",
+                readable=False,
+                notes="PDF has zero pages. Please enter details manually.",
+            )
 
-    raw_text = "\n".join(page.get_text("text") for page in doc)
-    text_ok, reason = is_text_readable(raw_text)
+        raw_text = "\n".join(page.get_text("text") for page in doc)
+        text_ok, reason = is_text_readable(raw_text)
 
-    if text_ok:
-        words, page_width = _extract_words_from_text_layer(doc)
-        lines = _group_words_into_lines(words, y_tolerance=5.0)
-        po_number, po_date, vendor_name, doc_total = _extract_header_fields(lines, page_width)
-        header_idx, bounds = _find_table_columns(lines)
-        line_items = (
-            _extract_line_items(lines, header_idx, bounds)
-            if header_idx is not None
-            else []
-        )
-        return ParsedPOResult(
-            po_number=po_number,
-            po_date=po_date,
-            vendor_name=vendor_name,
-            document_total_paise=doc_total,
-            line_items=line_items,
-            extraction_method="text_layer",
-            readable=True,
-            notes=None if line_items else "Header extracted; line-item table could not be parsed automatically.",
-        )
+        if text_ok:
+            words, page_width = _extract_words_from_text_layer(doc)
+            lines = _group_words_into_lines(words, y_tolerance=5.0)
+            po_number, po_date, vendor_name, doc_total = _extract_header_fields(lines, page_width)
+            header_idx, bounds = _find_table_columns(lines)
+            line_items = (
+                _extract_line_items(lines, header_idx, bounds)
+                if header_idx is not None
+                else []
+            )
+            return ParsedPOResult(
+                po_number=po_number,
+                po_date=po_date,
+                vendor_name=vendor_name,
+                document_total_paise=doc_total,
+                line_items=line_items,
+                extraction_method="text_layer",
+                readable=True,
+                notes=None if line_items else "Header extracted; line-item table could not be parsed automatically.",
+            )
 
-    # Text layer is missing or garbled -> attempt OCR if enabled
-    if settings.enable_ocr:
-        try:
-            ocr_words, ocr_text, page_width = _extract_words_via_ocr(doc)
+        # Text layer is missing or garbled -> attempt OCR if enabled
+        if settings.enable_ocr:
+            if len(doc) > settings.ocr_max_pages:
+                raise OCRProcessingError(
+                    f"Unreadable/scanned PDF has {len(doc)} pages, which exceeds the {settings.ocr_max_pages}-page OCR limit. "
+                    f"Please split the document into {settings.ocr_max_pages} pages or fewer, or enter the PO details manually."
+                )
+
+            ocr_dpi = max(72, settings.ocr_dpi)
+            ocr_y_tolerance = round(14.0 * (ocr_dpi / 250.0), 1)
+            try:
+                ocr_words, ocr_text, page_width = _extract_words_via_ocr(doc, dpi=ocr_dpi)
+            except Exception as exc:
+                logger.warning("OCR extraction unavailable or failed: %s", exc)
+                raise OCRProcessingError(
+                    "OCR extraction failed for this unreadable PDF. Please try again or enter the PO details manually."
+                ) from exc
+
             ocr_ok, ocr_reason = is_text_readable(ocr_text)
             if ocr_ok:
-                # 250 DPI image coordinates are ~3.5x larger than PDF points -> ~14px y tolerance
-                lines = _group_words_into_lines(ocr_words, y_tolerance=14.0)
+                lines = _group_words_into_lines(ocr_words, y_tolerance=ocr_y_tolerance)
                 po_number, po_date, vendor_name, doc_total = _extract_header_fields(lines, page_width)
                 header_idx, bounds = _find_table_columns(lines)
                 line_items = (
@@ -531,15 +560,19 @@ def parse_po_pdf(pdf_bytes: bytes) -> ParsedPOResult:
                     readable=True,
                     notes=f"Text layer unreadable ({reason}). Extracted using OCR.",
                 )
-            logger.info("OCR text not readable: %s", ocr_reason)
-        except Exception as exc:
-            logger.warning("OCR extraction unavailable or failed: %s", exc)
 
-    return ParsedPOResult(
-        extraction_method="manual",
-        readable=False,
-        notes=(
-            "This PDF cannot be read automatically (scan or garbled text layer). "
-            "Please enter the PO details manually."
-        ),
-    )
+            logger.info("OCR text not readable: %s", ocr_reason)
+            raise OCRProcessingError(
+                "OCR could not read usable PO text from this PDF. Please upload a clearer scan or enter the PO details manually."
+            )
+
+        return ParsedPOResult(
+            extraction_method="manual",
+            readable=False,
+            notes=(
+                "This PDF cannot be read automatically (scan or garbled text layer). "
+                "Please enter the PO details manually."
+            ),
+        )
+    finally:
+        doc.close()

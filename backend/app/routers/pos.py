@@ -1,18 +1,21 @@
 import os
 import re
 from decimal import Decimal
+import asyncio
+
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import get_current_user, has_role
 from app.config import get_settings
 from app.db import get_db
 from app.logging_config import logger
 from app.models import POActionHistory, POLineItem, PurchaseOrder, User
-from app.pdf_parser import parse_po_pdf
+from app.pdf_parser import OCRProcessingError, parse_po_pdf
 from app.schemas import (
     ActionHistoryOut,
     POCreateOrUpdateRequest,
@@ -30,6 +33,37 @@ from app.validation import compute_line_expected_paise, validate_purchase_order
 router = APIRouter(prefix="/api/pos", tags=["purchase-orders"])
 
 EDITABLE_STATUSES = {"DRAFT", "REJECTED"}
+
+# ---------------------------------------------------------------------------
+# OCR concurrency limiter
+# Initialized lazily on first request so it is created on the running event loop.
+# A single asyncio.Semaphore is safe to share across all requests because every
+# request runs on the same event loop in a single-process Uvicorn deployment.
+# ---------------------------------------------------------------------------
+_ocr_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_ocr_semaphore() -> asyncio.Semaphore:
+    global _ocr_semaphore
+    if _ocr_semaphore is None:
+        _ocr_semaphore = asyncio.Semaphore(get_settings().ocr_max_concurrent)
+    return _ocr_semaphore
+
+
+def _cleanup_uploaded_pdf(object_key: str) -> None:
+    """Attempt to delete an orphaned Storage object.
+
+    Called only in pre-commit exception handlers.  Any failure here is logged
+    as a warning and suppressed so it never replaces the original exception.
+    """
+    try:
+        storage_client.delete_pdf(object_key)
+    except Exception as del_exc:
+        logger.warning(
+            "Failed to delete orphaned PDF from storage (key=%s): %s",
+            object_key,
+            del_exc,
+        )
 
 
 def _load_po(db: Session, po_id: str) -> PurchaseOrder:
@@ -292,6 +326,9 @@ async def upload_po_pdf(
         )
 
     pdf_bytes = b"".join(chunks)
+    chunks.clear()
+    del chunks
+    pdf_size = len(pdf_bytes)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -309,76 +346,112 @@ async def upload_po_pdf(
             detail="Could not store PDF in object storage. Please try again.",
         )
 
-    # 2. Extract PO fields & line items
-    parsed = parse_po_pdf(pdf_bytes)
-
-    calc_total = sum(item.line_total_paise for item in parsed.line_items)
-    totals_match = (
-        bool(parsed.line_items)
-        and parsed.document_total_paise is not None
-        and abs(calc_total - parsed.document_total_paise) <= 100
-    )
-
-    po_number_clean = parsed.po_number.strip() if parsed.po_number else None
+    # 2. Extract PO fields & line items (off the async event loop) and persist cleanly
+    #
+    # IMPORTANT: the try/except below covers ONLY the operations that must be rolled
+    # back and whose Storage upload must be cleaned up on failure:
+    #   - parsing (possibly OCR)
+    #   - database inserts
+    #   - db.commit()
+    #
+    # The post-commit read-back (_load_po / _serialize_detail) is intentionally
+    # OUTSIDE this block so that a serialization error never triggers Storage deletion
+    # of a PDF that belongs to a successfully committed PO record.
     attempted_dup: str | None = None
-    notes = parsed.notes
+    po_id_committed: str | None = None
 
-    po = PurchaseOrder(
-        po_number=po_number_clean,
-        po_date=parsed.po_date,
-        vendor_name=parsed.vendor_name,
-        document_total_paise=parsed.document_total_paise,
-        calculated_total_paise=calc_total,
-        totals_match=totals_match,
-        extraction_method=parsed.extraction_method,
-        extraction_notes=notes,
-        status="DRAFT",
-        created_by=current_user.id,
-        pdf_storage_key=object_key,
-        pdf_filename=filename,
-        pdf_size_bytes=len(pdf_bytes),
-    )
-
-    # Attempt insert enforcing DB unique constraint on po_number.
-    # If duplicate po_number is detected on PDF upload, preserve the DRAFT with po_number=None
-    # so the creator sees the highlighted duplicate warning in the review form.
     try:
-        with db.begin_nested():
-            db.add(po)
-            db.flush()
-    except IntegrityError:
-        attempted_dup = po_number_clean
-        po.po_number = None
-        dup_note = f"Duplicate PO detected: '{attempted_dup}' already exists in the system."
-        po.extraction_notes = f"{notes} | {dup_note}" if notes else dup_note
-        db.add(po)
-        db.flush()
+        async with _get_ocr_semaphore():
+            parsed = await run_in_threadpool(parse_po_pdf, pdf_bytes)
+        del pdf_bytes
 
-    for idx, li in enumerate(parsed.line_items):
-        db.add(
-            POLineItem(
-                po_id=po.id,
-                line_order=idx,
-                sku=li.sku,
-                description=li.description,
-                quantity=li.quantity,
-                unit_price_paise=li.unit_price_paise,
-                line_total_paise=li.line_total_paise,
-            )
+        calc_total = sum(item.line_total_paise for item in parsed.line_items)
+        totals_match = (
+            bool(parsed.line_items)
+            and parsed.document_total_paise is not None
+            and abs(calc_total - parsed.document_total_paise) <= 100
         )
 
-    _record_history(
-        db,
-        po_id=po.id,
-        user=current_user,
-        action="CREATED",
-        from_status=None,
-        to_status="DRAFT",
-        remark=f"Uploaded PDF ({parsed.extraction_method})",
-    )
-    db.commit()
+        po_number_clean = parsed.po_number.strip() if parsed.po_number else None
+        notes = parsed.notes
 
-    loaded = _load_po(db, po.id)
+        po = PurchaseOrder(
+            po_number=po_number_clean,
+            po_date=parsed.po_date,
+            vendor_name=parsed.vendor_name,
+            document_total_paise=parsed.document_total_paise,
+            calculated_total_paise=calc_total,
+            totals_match=totals_match,
+            extraction_method=parsed.extraction_method,
+            extraction_notes=notes,
+            status="DRAFT",
+            created_by=current_user.id,
+            pdf_storage_key=object_key,
+            pdf_filename=filename,
+            pdf_size_bytes=pdf_size,
+        )
+
+        # Attempt insert enforcing DB unique constraint on po_number.
+        # If duplicate po_number is detected on PDF upload, preserve the DRAFT with po_number=None
+        # so the creator sees the highlighted duplicate warning in the review form.
+        try:
+            with db.begin_nested():
+                db.add(po)
+                db.flush()
+        except IntegrityError:
+            attempted_dup = po_number_clean
+            po.po_number = None
+            dup_note = f"Duplicate PO detected: '{attempted_dup}' already exists in the system."
+            po.extraction_notes = f"{notes} | {dup_note}" if notes else dup_note
+            db.add(po)
+            db.flush()
+
+        for idx, li in enumerate(parsed.line_items):
+            db.add(
+                POLineItem(
+                    po_id=po.id,
+                    line_order=idx,
+                    sku=li.sku,
+                    description=li.description,
+                    quantity=li.quantity,
+                    unit_price_paise=li.unit_price_paise,
+                    line_total_paise=li.line_total_paise,
+                )
+            )
+
+        _record_history(
+            db,
+            po_id=po.id,
+            user=current_user,
+            action="CREATED",
+            from_status=None,
+            to_status="DRAFT",
+            remark=f"Uploaded PDF ({parsed.extraction_method})",
+        )
+        db.commit()
+        po_id_committed = po.id  # commit succeeded — Storage must not be deleted after this
+
+    except OCRProcessingError as exc:
+        db.rollback()
+        _cleanup_uploaded_pdf(object_key)
+        logger.warning("OCR upload rejected for user=%s: %s", current_user.username, exc)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        )
+    except HTTPException:
+        db.rollback()
+        _cleanup_uploaded_pdf(object_key)
+        raise
+    except Exception:
+        db.rollback()
+        _cleanup_uploaded_pdf(object_key)
+        raise
+
+    # Post-commit: read back the full record and serialize.
+    # Any exception here propagates as-is (500).  Storage is never touched because
+    # po_id_committed is set only after db.commit() returns successfully.
+    loaded = _load_po(db, po_id_committed)
     return _serialize_detail(db, loaded, attempted_duplicate_po=attempted_dup)
 
 
